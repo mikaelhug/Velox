@@ -409,7 +409,7 @@ final class EngineController {
         let staged = await withCheckedContinuation { (cont: CheckedContinuation<Updater.StagedUpdate?, Never>) in
             DispatchQueue.global(qos: .userInitiated).async { cont.resume(returning: Updater.stageLatestUpdate()) }
         }
-        guard let staged else { updateInProgress = false; return }
+        guard let staged else { updateInProgress = false; await checkForUpdates(); return }
         // Re-check: the download can take minutes, and the user may have started a workspace
         // operation or quit meanwhile.
         guard !isEngineOwned, !isTerminating else {

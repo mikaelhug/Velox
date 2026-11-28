@@ -41,12 +41,13 @@ public enum Updater {
         }
         let latest = release.tag.hasPrefix("v") ? String(release.tag.dropFirst()) : release.tag
         let available = compareSemver(latest, current) > 0
+        let refusal = available ? recordedSystemRefusal(release.tag, version: latest) : nil
         return UpdateCheckResult(
             currentVersion: current,
             latestVersion: latest,
-            isUpdateAvailable: available,
+            isUpdateAvailable: available && refusal == nil,
             releaseURL: release.htmlURL.isEmpty ? nil : release.htmlURL,
-            message: available ? "Velox \(latest) is available." : "Velox is up to date (\(current)).")
+            message: refusal ?? (available ? "Velox \(latest) is available." : "Velox is up to date (\(current))."))
     }
 
     /// Check the configured GitHub repo for a newer release.
@@ -68,6 +69,9 @@ public enum Updater {
         guard compareSemver(latest, Versions.velox) > 0 else {
             print("Velox is up to date (v\(Versions.velox)).")
             return
+        }
+        if let refusal = recordedSystemRefusal(release.tag, version: latest) {
+            print(refusal); return
         }
 
         print("Update available: v\(latest)  (you have v\(Versions.velox))")
@@ -127,6 +131,9 @@ public enum Updater {
         let latest = release.tag.hasPrefix("v") ? String(release.tag.dropFirst()) : release.tag
         guard compareSemver(latest, Versions.velox) > 0 else {
             print("Velox is up to date (v\(Versions.velox))."); return nil
+        }
+        if let refusal = recordedSystemRefusal(release.tag, version: latest) {
+            Log.error("update: \(refusal)"); return nil
         }
         return stage(release)
     }
@@ -217,14 +224,26 @@ public enum Updater {
         // trusted root) could therefore advertise a high tag pointing at an older, genuinely
         // signed build and downgrade us onto a known-vulnerable version. Read the version out
         // of the STAGED bundle — which the signature does cover — and require a real upgrade.
-        let stagedVersion = (NSDictionary(contentsOf: newApp
-            .appendingPathComponent("Contents/Info.plist"))?["CFBundleShortVersionString"]
-            as? String) ?? ""
+        let info = NSDictionary(contentsOf: newApp.appendingPathComponent("Contents/Info.plist"))
+        let stagedVersion = info?["CFBundleShortVersionString"] as? String ?? ""
         guard compareSemver(stagedVersion, Versions.velox) > 0 else {
             Log.error("update: staged bundle reports v\(stagedVersion.isEmpty ? "?" : stagedVersion)"
                       + ", which is not newer than v\(Versions.velox) — refusing "
                       + "(advertised \(release.tag)). Possible downgrade or replay.")
             try? fm.removeItem(at: staging); reveal(dest); return nil
+        }
+        // OS gate: never swap in an app this Mac can't launch — the updater lives in the app,
+        // so that would strand the user on a dead install. This check must ship in a release
+        // BEFORE Velox raises its own minimum to macOS 27: only clients that already carry it
+        // can refuse the first 27-only build. Nothing is revealed (a manual install would be
+        // just as dead); the refusal is recorded so later checks say why, not offer it again.
+        // An absent key means "no minimum" (as for Launch Services): only a present value gates.
+        if let minimumOS = info?["LSMinimumSystemVersion"] as? String,
+           !meetsMinimumSystem(minimumOS, running: ProcessInfo.processInfo.operatingSystemVersion) {
+            Log.error("update: \(systemRefusal(version: stagedVersion, minimum: minimumOS)) Not installing.")
+            try? fm.removeItem(at: staging); try? fm.removeItem(at: dest)
+            try? minimumOS.write(to: systemRefusalMarker(release.tag), atomically: true, encoding: .utf8)
+            return nil
         }
         return StagedUpdate(tag: release.tag, archive: dest, staging: staging,
                             newApp: newApp, target: target)
@@ -367,5 +386,38 @@ public enum Updater {
             if x != y { return x < y ? -1 : 1 }
         }
         return 0
+    }
+
+    /// Can a bundle whose `LSMinimumSystemVersion` is `minimum` launch on `running`?
+    /// Dotted major.minor.patch, missing parts = 0. Fails CLOSED: an empty or unparseable
+    /// value is "not installable". `package` so the selftest can exercise it.
+    package static func meetsMinimumSystem(_ minimum: String, running: OperatingSystemVersion) -> Bool {
+        let parts = minimum.trimmingCharacters(in: .whitespacesAndNewlines)
+            .split(separator: ".", omittingEmptySubsequences: false)
+        let want = parts.compactMap { p in p.allSatisfy { ("0"..."9").contains($0) } ? Int(p) : nil }
+        guard (1...3).contains(parts.count), want.count == parts.count else { return false }
+        let have = [running.majorVersion, running.minorVersion, running.patchVersion]
+        return !have.lexicographicallyPrecedes(want + Array(repeating: 0, count: 3 - want.count))
+    }
+
+    private static func systemRefusal(version: String, minimum: String) -> String {
+        let os = ProcessInfo.processInfo.operatingSystemVersion
+        let running = "\(os.majorVersion).\(os.minorVersion)" + (os.patchVersion > 0 ? ".\(os.patchVersion)" : "")
+        return "Velox \(version) needs macOS \(minimum.isEmpty ? "?" : minimum) (this Mac: \(running))."
+    }
+
+    /// `updates/<tag>/requires-macos`: the minimum `stage` found in a refused bundle.
+    private static func systemRefusalMarker(_ tag: String) -> URL {
+        Paths.root.appendingPathComponent("updates/\(tag)/requires-macos")
+    }
+
+    /// The OS refusal `stage` recorded for `tag`, while this Mac still can't run it — so a
+    /// later check reports it instead of offering (and re-downloading) the same update.
+    private static func recordedSystemRefusal(_ tag: String, version: String) -> String? {
+        guard safePathComponent(tag),
+              let minimum = try? String(contentsOf: systemRefusalMarker(tag), encoding: .utf8),
+              !meetsMinimumSystem(minimum, running: ProcessInfo.processInfo.operatingSystemVersion)
+        else { return nil }
+        return systemRefusal(version: version, minimum: minimum)
     }
 }

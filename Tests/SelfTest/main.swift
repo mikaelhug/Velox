@@ -1714,6 +1714,28 @@ do {
     check(Updater.compareSemver("0.9.9", "1.0.0") < 0, "major bump wins")
 }
 
+// MARK: Updater OS gate (LSMinimumSystemVersion vs the running macOS)
+
+section("Updater.meetsMinimumSystem")
+do {
+    let os = OperatingSystemVersion(majorVersion: 26, minorVersion: 3, patchVersion: 1)
+    check(Updater.meetsMinimumSystem("26.3.1", running: os), "equal version installs")
+    check(Updater.meetsMinimumSystem("15.0", running: os), "older minimum installs")
+    check(!Updater.meetsMinimumSystem("27.0", running: os), "newer major refused")
+    check(!Updater.meetsMinimumSystem("26.3.2", running: os), "newer patch refused")
+    check(!Updater.meetsMinimumSystem("26.10", running: os), "numeric (not lexical) minor compare")
+    check(Updater.meetsMinimumSystem("26.3", running: os), "two-part minimum: missing patch = 0")
+    check(Updater.meetsMinimumSystem("26", running: os), "one-part minimum: missing minor/patch = 0")
+    let exact = OperatingSystemVersion(majorVersion: 27, minorVersion: 0, patchVersion: 0)
+    check(Updater.meetsMinimumSystem("27.0", running: exact), "two-part equals three-part 27.0.0")
+    check(Updater.meetsMinimumSystem("27.0.0", running: exact), "three-part equal")
+    check(Updater.meetsMinimumSystem(" 26.3\n", running: os), "surrounding whitespace tolerated")
+    for garbage in ["", "abc", "27.x", "26..3", "26.3.", ".26", "26.3.1.0", "+26", "-1", "26.3 beta",
+                    "99999999999999999999"] {
+        check(!Updater.meetsMinimumSystem(garbage, running: os), "garbage \"\(garbage)\" not installable")
+    }
+}
+
 // MARK: Ed25519 release-signature verification
 
 section("Updater.ed25519Verify")
