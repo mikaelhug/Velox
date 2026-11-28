@@ -33,32 +33,37 @@ struct MachinesView: View {
 
     @Environment(MachineController.self) private var machines
     @Environment(EngineController.self) private var engine
-    @Environment(\.openWindow) private var openWindow
     @Environment(\.openMachineSettings) private var openSettings
 
     @State private var selection: Set<String> = []
     @State private var checkpointsFor: MachineSession?
-    /// The VM whose saved state Start Fresh would discard (asks first).
-    @State private var startFreshFor: MachineSession?
+    @State private var powerPrompt: MachinePowerPrompt?
     @State private var tableLayout: TableColumnCustomization<MachineRow> = TableLayout.load("machines1")
     @AppStorage("machines.inspector") private var showInspector = false
 
     // MARK: - Rows
 
-    private var vmRows: [MachineRow] { machines.listings.map { .vm($0.id) } }
-    private var appRows: [MachineRow] { machines.foreignProcesses.map { .app($0.key) } }
-    private var allRows: [MachineRow] { [.engine] + vmRows + appRows }
+    /// The table's rows, built once per body.
+    private struct Rows {
+        let vm: [MachineRow]
+        let app: [MachineRow]
+        let all: [MachineRow]
+        private let byID: [String: MachineRow]
 
-    private func row(for id: String) -> MachineRow? { allRows.first { $0.id == id } }
+        init(vm: [MachineRow], app: [MachineRow]) {
+            self.vm = vm
+            self.app = app
+            all = [.engine] + vm + app
+            byID = Dictionary(all.map { ($0.id, $0) }, uniquingKeysWith: { a, _ in a })
+        }
 
-    private var selectedRows: [MachineRow] {
-        TableSelection(rows: allRows.map(\.id)).resolve(selection).compactMap(row(for:))
+        func row(for id: String) -> MachineRow? { byID[id] }
+        var selection: TableSelection { TableSelection(rows: all.map(\.id)) }
+        func resolve(_ ids: Set<String>) -> [MachineRow] { selection.resolve(ids).compactMap(row(for:)) }
     }
 
-    /// The one selected row, for the toolbar and inspector.
-    private var focused: MachineRow? {
-        let rows = selectedRows
-        return rows.count == 1 ? rows[0] : nil
+    private var rows: Rows {
+        Rows(vm: machines.listings.map { .vm($0.id) }, app: machines.foreignProcesses.map { .app($0.key) })
     }
 
     private var isEmpty: Bool {
@@ -68,55 +73,57 @@ struct MachinesView: View {
     // MARK: - Body
 
     var body: some View {
-        content
-            .toolbar { toolbar }
+        let rows = self.rows
+        let selected = rows.resolve(selection)
+        // The one selected row (and its session), for the toolbar, inspector and shortcuts.
+        let focused = selected.count == 1 ? selected[0] : nil
+        let session: MachineSession? = if case .vm(let id) = focused { machines.existingSession(id) } else { nil }
+        content(rows)
+            .toolbar { toolbar(selected, focused, session) }
             .inspector(isPresented: $showInspector) {
-                MachineInspector(row: focused, showEngineLogs: showEngineLogs)
+                MachineInspector(row: focused, session: session, showEngineLogs: showEngineLogs)
                     .inspectorColumnWidth(min: 240, ideal: 280, max: 400)
             }
+            // Keyboard-first, like Containers: ⌘I inspector, ⌘⌫ move the VM to the Trash.
+            .background(Group {
+                Button("") { showInspector.toggle() }
+                    .keyboardShortcut("i").hidden()
+                Button("") {
+                    if case .vm(let id) = focused, let session = machines.session(id),
+                       session.capabilities.delete.isAllowed {
+                        machines.panel.begin(.delete(id: session.id, name: session.name))
+                    }
+                }
+                .keyboardShortcut(.delete, modifiers: .command).hidden()
+            })
             .safeAreaInset(edge: .top, spacing: 0) { manifestBanner }
-            .checkpointsSheet($checkpointsFor, actions: .session)
-            .confirmationDialog("Start “\(startFreshFor?.name ?? "")” fresh?",
-                                isPresented: Binding(get: { startFreshFor != nil },
-                                                     set: { if !$0 { startFreshFor = nil } }),
-                                titleVisibility: .visible, presenting: startFreshFor) { session in
-                Button("Start Fresh", role: .destructive) { Task { await session.startFresh() } }
-            } message: { _ in
-                Text(MachineSession.startFreshConfirm)
-            }
+            .checkpointsSheet($checkpointsFor)
+            .machinePowerConfirmations($powerPrompt)
             .persistTableLayout(tableLayout, "machines1")
             .retaining(machines.sampler)
             .task { await machines.loadIfNeeded() }
     }
 
-    @ViewBuilder
-    private var content: some View {
-        if isEmpty {
-            VStack(spacing: 0) {
-                table.frame(height: tableHeight)
-                Divider()
-                ContentUnavailableView {
-                    Label("No Virtual Machines", systemImage: SidebarItem.machines.systemImage)
-                } description: {
-                    Text("Run macOS or Linux on this Mac.")
-                } actions: {
-                    Button("New VM…") { beginNew() }
-                    Button("Add Existing…") { Task { await machines.chooseExisting() } }
+    /// The table keeps its full height; with no VMs the empty state sits under its rows.
+    private func content(_ rows: Rows) -> some View {
+        table(rows)
+            .overlay(alignment: .bottom) {
+                if isEmpty {
+                    ContentUnavailableView {
+                        Label("No Virtual Machines", systemImage: SidebarItem.machines.systemImage)
+                    } description: {
+                        Text("Run macOS or Linux on this Mac.")
+                    } actions: {
+                        Button("New VM…") { machines.beginNew() }
+                        Button("Add Existing…") { Task { await machines.chooseExisting() } }
+                    }
+                    .fixedSize(horizontal: false, vertical: true)
+                    .padding(.bottom, 48)
                 }
-                .frame(maxHeight: .infinity)
             }
-        } else {
-            table
-        }
     }
 
-    /// Room for the engine and any other-app rows above the empty state.
-    private var tableHeight: CGFloat {
-        let rows = 1 + appRows.count
-        return 32 + CGFloat(rows) * 30 + (appRows.isEmpty ? 0 : 30)
-    }
-
-    private var table: some View {
+    private func table(_ rows: Rows) -> some View {
         Table(of: MachineRow.self, selection: $selection, columnCustomization: $tableLayout) {
             TableColumn("Name") { row in MachineNameCell(row: row) }
                 .width(min: 160, ideal: 220)
@@ -147,23 +154,23 @@ struct MachinesView: View {
         } rows: {
             TableRow(MachineRow.engine)
             Section("Velox") {
-                ForEach(vmRows) { TableRow($0) }
+                ForEach(rows.vm) { TableRow($0) }
             }
-            if !appRows.isEmpty {
+            if !rows.app.isEmpty {
                 Section("Other Apps") {
-                    ForEach(appRows) { TableRow($0) }
+                    ForEach(rows.app) { TableRow($0) }
                 }
             }
         }
         .alternatingRowBackgrounds(.disabled)
         .suppressHorizontalScroller()
         .contextMenu(forSelectionType: String.self) { ids in
-            menu(for: ids)
+            menu(for: rows.resolve(ids))
         } primaryAction: { ids in
-            guard ids.count == 1, let id = ids.first, let row = row(for: id) else { return }
+            guard ids.count == 1, let id = ids.first, let row = rows.row(for: id) else { return }
             open(row)
         }
-        .honestSelection($selection) { TableSelection(rows: allRows.map(\.id)) }
+        .honestSelection($selection) { rows.selection }
     }
 
     // MARK: - Manifest error
@@ -171,23 +178,14 @@ struct MachinesView: View {
     @ViewBuilder
     private var manifestBanner: some View {
         if let error = machines.manifestError {
-            HStack(spacing: 8) {
-                Image(systemName: "exclamationmark.triangle.fill").foregroundStyle(.orange)
-                Text(error).font(.callout).lineLimit(2)
-                Spacer()
+            BannerView(text: error, systemImage: "exclamationmark.triangle", tint: .orange) {
                 Button("Start a New List…") { machines.panel.begin(.resetList) }
                     .controlSize(.small)
             }
-            .padding(.horizontal, 12).padding(.vertical, 8)
-            .background(.bar)
         }
     }
 
     // MARK: - Actions
-
-    private func beginNew() {
-        machines.panel.beginNew(folder: engine.config.machineFolderURL)
-    }
 
     /// Double-click / Return / Open: a VM's window, the engine's log, the owner app.
     private func open(_ row: MachineRow) {
@@ -196,7 +194,7 @@ struct MachinesView: View {
             showEngineLogs()
         case .vm(let id):
             guard machines.listing(id)?.spec != nil else { return }
-            openWindow(id: WindowID.machine, value: MachineWindowTarget(machineID: id))
+            machines.openWindow(id)
         case .app(let key):
             if let machine = machines.foreignMachine(key) { machines.openOwnerApp(machine) }
         }
@@ -205,8 +203,7 @@ struct MachinesView: View {
     // MARK: - Context menu
 
     @ViewBuilder
-    private func menu(for ids: Set<String>) -> some View {
-        let rows = TableSelection(rows: allRows.map(\.id)).resolve(ids).compactMap(row(for:))
+    private func menu(for rows: [MachineRow]) -> some View {
         if rows.count == 1 {
             switch rows[0] {
             case .engine: engineMenu
@@ -214,21 +211,14 @@ struct MachinesView: View {
             case .app(let key): if let m = machines.foreignMachine(key) { foreignMenu(m) }
             }
         } else {
-            let sessions = rows.compactMap { row -> MachineSession? in
-                if case .vm(let id) = row { return machines.session(id) }
-                return nil
-            }
-            if !sessions.isEmpty {
-                Button("Start") { for s in sessions where s.capabilities.start.isAllowed { Task { await s.start() } } }
-                    .disabled(!sessions.contains { $0.capabilities.start.isAllowed })
-                Button("Shut Down") {
-                    for s in sessions where s.capabilities.shutDown.isAllowed { Task { await s.shutDown() } }
-                }
-                .disabled(!sessions.contains { $0.capabilities.shutDown.isAllowed })
-                Button("Restart") {
-                    for s in sessions where s.capabilities.shutDown.isAllowed { Task { await s.restart() } }
-                }
-                .disabled(!sessions.contains { $0.capabilities.shutDown.isAllowed })
+            let bulk = MachineBulk(rows, machines)
+            if !bulk.ids.isEmpty {
+                Button("Start") { bulk.start() }
+                    .disabled(!bulk.canStart)
+                Button("Shut Down") { bulk.shutDown() }
+                    .disabled(!bulk.canShutDown)
+                Button("Restart") { bulk.restart() }
+                    .disabled(!bulk.canShutDown)
             }
         }
     }
@@ -242,7 +232,7 @@ struct MachinesView: View {
                 .disabled(!control.isEnabled)
         }
         Divider()
-        Button("Settings…") { openWindow(id: WindowID.settings) }
+        Button("Settings…") { AppPresence.openSettings() }
     }
 
     @ViewBuilder
@@ -250,50 +240,29 @@ struct MachinesView: View {
         let panel = machines.panel
         if let session = machines.session(id) {
             let caps = session.capabilities
-            let busy = MachineFileJobs.shared.busy[id] != nil
             Button("Open") { open(.vm(id)) }
             Button("Settings…") { openSettings?(id) }
-                .disabled(!session.bundleExists || session.lockedElsewhere)
+                .disabled(!caps.editSettings.isAllowed)
             Divider()
-            if session.state == .paused {
-                Button("Resume") { Task { await session.resume() } }
-                    .disabled(!caps.resume.isAllowed)
-            } else if caps.needsInstall {
+            if caps.needsInstall {
                 Menu("Install macOS") {
-                    Button("Latest") { machines.installMacOS(id, chooseFile: false) }
-                    Button("Choose IPSW…") { machines.installMacOS(id, chooseFile: true) }
+                    MachineInstallItems(capability: caps.install) { machines.installMacOS(id, chooseFile: $0) }
                 }
-            } else {
-                Button(session.state == .suspended ? "Resume" : "Start") { Task { await session.start() } }
-                    .disabled(!caps.start.isAllowed)
-                if session.state == .suspended {
-                    Button("Start Fresh…") { startFreshFor = session }
-                        .disabled(!caps.start.isAllowed)
-                }
+                .disabled(!caps.install.isAllowed)
             }
-            Button("Shut Down") { Task { await session.shutDown() } }
-                .disabled(!caps.shutDown.isAllowed)
-            Button("Restart") { Task { await session.restart() } }
-                .disabled(!caps.shutDown.isAllowed)
-            Button("Pause") { Task { await session.pause() } }
-                .disabled(!caps.pause.isAllowed)
-            Button("Suspend") { Task { await session.suspend() } }
-                .disabled(!caps.suspend.isAllowed)
-            Button("Force Stop…") { panel.begin(.forceStop(id: id, name: session.name)) }
-                .disabled(!caps.forceStop.isAllowed)
+            MachinePowerItems(session: session, showsIcons: false, ask: { powerPrompt = $0 })
             Divider()
             Button("Take Checkpoint") { Task { await session.takeCheckpoint() } }
                 .disabled(!caps.checkpoint.isAllowed)
             Button("Checkpoints…") { checkpointsFor = session }
-                .disabled(!session.bundleExists || session.lockedElsewhere)
+                .disabled(!caps.editSettings.isAllowed)
             Divider()
             Button("Rename…") { panel.begin(.rename(id: id, name: session.name), suggesting: session.name) }
-                .disabled(!session.bundleExists || session.lockedElsewhere || busy)
+                .disabled(!caps.rename.isAllowed)
             Button("Duplicate") { Task { await machines.duplicate(id) } }
-                .disabled(!caps.duplicate.isAllowed || busy || !machines.fileJobsOpen)
+                .disabled(!caps.duplicate.isAllowed)
             Button("Move…") { Task { await machines.move(id) } }
-                .disabled(session.isLive || session.lockedElsewhere || !session.bundleExists || busy
-                          || !machines.fileJobsOpen)
+                .disabled(!caps.move.isAllowed)
             Divider()
             if let address = machines.address(id) {
                 Button("Copy IP Address") { RowActions.copy(address.ip) }
@@ -306,15 +275,14 @@ struct MachinesView: View {
                 .disabled(!session.bundleExists)
             Divider()
             Button("Remove from List…") { panel.begin(.remove(id: id, name: session.name)) }
-                .disabled(!caps.removeFromList.isAllowed || busy)
+                .disabled(!caps.removeFromList.isAllowed)
             Button("Move to Trash…", role: .destructive) { panel.begin(.delete(id: id, name: session.name)) }
-                .disabled(!caps.delete.isAllowed || busy)
+                .disabled(!caps.delete.isAllowed)
         } else if let listing = machines.listing(id) {
             // Not found / unreadable: nothing to run, only ways out.
-            let name = listing.bundle.url.deletingPathExtension().lastPathComponent
             Button("Show in Finder") { machines.revealInFinder(id) }
                 .disabled(!listing.bundle.exists)
-            Button("Remove from List…") { panel.begin(.remove(id: id, name: name)) }
+            Button("Remove from List…") { panel.begin(.remove(id: id, name: listing.displayName)) }
         }
     }
 
@@ -332,30 +300,41 @@ struct MachinesView: View {
     // MARK: - Toolbar
 
     @ToolbarContentBuilder
-    private var toolbar: some ToolbarContent {
+    private func toolbar(_ selected: [MachineRow], _ focused: MachineRow?,
+                         _ session: MachineSession?) -> some ToolbarContent {
+        let bulk = MachineBulk(selected, machines)
+        // The engine row alone has its own control; with VMs selected, Start and Shut Down
+        // act on those.
+        let engineOnly = selected == [.engine]
         ToolbarItem(placement: .primaryAction) {
             Menu {
-                Button("New VM…") { beginNew() }
+                Button("New VM…") { machines.beginNew() }
                 Button("Add Existing…") { Task { await machines.chooseExisting() } }
-            } label: { Label("New VM", systemImage: "plus") } primaryAction: { beginNew() }
+            } label: { Label("New VM", systemImage: "plus") } primaryAction: { machines.beginNew() }
                 .help("New VM")
         }
         ToolbarItem(placement: .primaryAction) {
             ControlGroup {
-                Button { startFocused() } label: { Label("Start", systemImage: "play.fill") }
-                    .help("Start")
-                    .disabled(!canStartFocused)
-                Button { stopFocused() } label: { Label("Shut Down", systemImage: "stop.fill") }
-                    .help("Shut Down")
-                    .disabled(!canStopFocused)
+                Button {
+                    if engineOnly { runEngine(start: true) } else { bulk.start() }
+                } label: { Label("Start", systemImage: "play.fill") }
+                    .help(engineOnly ? engineControl?.reason ?? "Start" : startHelp(bulk))
+                    .disabled(engineOnly ? !engineCan(start: true) : !bulk.canStart)
+                Button {
+                    if engineOnly { runEngine(start: false) } else { bulk.shutDown() }
+                } label: { Label("Shut Down", systemImage: "power") }
+                    .help(engineOnly ? engineControl?.reason ?? "Shut Down" : shutDownHelp(bulk))
+                    .disabled(engineOnly ? !engineCan(start: false) : !bulk.canShutDown)
             }
         }
         ToolbarItem(placement: .primaryAction) {
-            Button { checkpointsFor = focusedSession } label: {
-                Label("Checkpoints", systemImage: "clock.arrow.trianglehead.counterclockwise.rotate.90")
+            Button {
+                if case .vm(let id) = focused { checkpointsFor = machines.session(id) }
+            } label: {
+                Label("Checkpoints", systemImage: CheckpointsView.symbol)
             }
-            .help("Checkpoints")
-            .disabled(focusedSession.map { !$0.bundleExists || $0.lockedElsewhere } ?? true)
+            .help(session?.capabilities.editSettings.reason ?? "Checkpoints")
+            .disabled(!checkpointsEnabled(focused, session))
         }
         ToolbarItem(placement: .primaryAction) {
             Button { if let focused { open(focused) } } label: {
@@ -366,7 +345,7 @@ struct MachinesView: View {
         }
         ToolbarItem(placement: .automatic) {
             Button {
-                Task { await machines.reload() }
+                Task { await machines.reload(refreshingFacts: true) }
                 machines.sampler.discover()
             } label: { Label("Refresh", systemImage: "arrow.clockwise") }
                 .help("Refresh")
@@ -383,52 +362,74 @@ struct MachinesView: View {
         EngineControl(engine, runsElsewhere: machines.engineRunsElsewhere)
     }
 
-    private var focusedSession: MachineSession? {
-        if case .vm(let id) = focused { return machines.session(id) }
-        return nil
+    private func engineCan(start: Bool) -> Bool {
+        guard let c = engineControl else { return false }
+        return c.isEnabled && c.isStart == start
     }
 
-    private var canStartFocused: Bool {
-        switch focused {
-        case .engine:
-            guard let c = engineControl else { return false }
-            return c.isEnabled && c.isStart
-        case .vm:
-            guard let s = focusedSession else { return false }
-            return s.capabilities.start.isAllowed || s.capabilities.resume.isAllowed
-        default: return false
-        }
+    private func runEngine(start: Bool) {
+        if engineCan(start: start) { engineControl?.run() }
     }
 
-    private var canStopFocused: Bool {
-        switch focused {
-        case .engine:
-            guard let c = engineControl else { return false }
-            return c.isEnabled && !c.isStart
-        case .vm: return focusedSession?.capabilities.shutDown.isAllowed ?? false
-        default: return false
-        }
+    /// One VM: Start, Resume, or why neither can. Several: what the button does.
+    private func startHelp(_ bulk: MachineBulk) -> String {
+        guard bulk.ids.count == 1 else { return "Start" }
+        if let session = bulk.sessions.first { return session.startHelp }
+        return machines.hasSavedState(bulk.ids[0]) ? "Resume" : "Start"
     }
 
-    private func startFocused() {
-        switch focused {
-        case .engine:
-            if let c = engineControl, c.isEnabled, c.isStart { c.run() }
-        case .vm:
-            guard let s = focusedSession else { return }
-            if s.state == .paused { Task { await s.resume() } } else { Task { await s.start() } }
-        default: break
-        }
+    private func shutDownHelp(_ bulk: MachineBulk) -> String {
+        guard bulk.ids.count == 1, let session = bulk.sessions.first else { return "Shut Down" }
+        return session.capabilities.shutDown.reason ?? "Shut Down"
     }
 
-    private func stopFocused() {
-        switch focused {
-        case .engine:
-            if let c = engineControl, c.isEnabled, !c.isStart { c.run() }
-        case .vm:
-            if let s = focusedSession { Task { await s.shutDown() } }
-        default: break
-        }
+    /// A VM nobody touched yet is off: Checkpoints opens once the listing is readable.
+    private func checkpointsEnabled(_ row: MachineRow?, _ session: MachineSession?) -> Bool {
+        guard case .vm(let id) = row else { return false }
+        if let session { return session.capabilities.editSettings.isAllowed }
+        return machines.listing(id)?.spec != nil
+    }
+}
+
+/// Power actions over several VMs, for the toolbar and the context menu: each VM acts where
+/// its own capabilities allow. Reads existing sessions only; Start makes the missing ones.
+@MainActor
+private struct MachineBulk {
+    /// The selected Velox VMs.
+    let ids: [String]
+    /// Their sessions, where one exists.
+    let sessions: [MachineSession]
+    private let machines: MachineController
+
+    init(_ rows: [MachineRow], _ machines: MachineController) {
+        ids = rows.compactMap { if case .vm(let id) = $0 { id } else { nil } }
+        sessions = ids.compactMap(machines.existingSession)
+        self.machines = machines
+    }
+
+    var canStart: Bool {
+        sessions.contains { $0.capabilities.start.isAllowed || $0.capabilities.resume.isAllowed }
+            || ids.contains { machines.existingSession($0) == nil && machines.isStartable($0) }
+    }
+    var canShutDown: Bool { sessions.contains { $0.capabilities.shutDown.isAllowed } }
+
+    func start() {
+        for id in ids { machines.session(id)?.startOrResume() }
+    }
+
+    func shutDown() {
+        for s in sessions where s.capabilities.shutDown.isAllowed { Task { await s.shutDown() } }
+    }
+
+    func restart() {
+        for s in sessions where s.capabilities.shutDown.isAllowed { Task { await s.restart() } }
+    }
+}
+
+private extension MachineController {
+    /// A VM with no session is off: it can start once readable and installed.
+    func isStartable(_ id: String) -> Bool {
+        listing(id)?.spec?.isInstalled == true
     }
 }
 
@@ -459,23 +460,18 @@ private struct MachineNameCell: View {
         switch row {
         case .engine: return "shippingbox"
         case .vm(let id):
-            switch machines.listing(id)?.spec?.guest {
-            case .macOS: return "apple.logo"
-            case .linux: return "terminal"
-            case nil: return "questionmark.square.dashed"
-            }
+            return machines.listing(id)?.spec?.guest.symbol ?? "questionmark.square.dashed"
         case .app: return "desktopcomputer"
         }
     }
 
     private var title: String {
         switch row {
-        case .engine: return "Docker Engine"
+        case .engine: return VMConfiguration.engineDisplayLabel
         case .vm(let id):
-            guard let listing = machines.listing(id) else { return id }
-            return listing.spec?.name ?? listing.bundle.url.deletingPathExtension().lastPathComponent
+            return machines.listing(id)?.displayName ?? id
         case .app(let key):
-            return machines.foreignMachine(key, resolvingOwnerApp: false)?.name ?? "VM"
+            return machines.foreignMachine(key)?.name ?? "VM"
         }
     }
 
@@ -484,7 +480,7 @@ private struct MachineNameCell: View {
         case .engine: return engine.activeWorkspace?.name
         case .vm(let id): return machines.listing(id)?.spec?.guest.displayName
         case .app(let key):
-            return machines.foreignMachine(key, resolvingOwnerApp: false)?.ownerLabel
+            return machines.foreignMachine(key)?.ownerLabel
         }
     }
 }
@@ -510,11 +506,8 @@ private struct MachineStatusCell: View {
                         Text(s.text)
                     }
                 }
-                .font(.caption)
                 .lineLimit(1)
-                .padding(.horizontal, 7).padding(.vertical, 2)
-                .background(s.tint.opacity(0.16), in: Capsule())
-                .foregroundStyle(s.tint)
+                .statusCapsule(tint: s.tint)
             }
         }
         .help(s.help ?? s.text)
@@ -524,88 +517,13 @@ private struct MachineStatusCell: View {
         switch row {
         case .engine: return MachineStatus.engine(engine, machines)
         case .vm(let id):
-            if let job = MachineFileJobs.shared.busy[id] {
-                return MachineStatus(text: job.rawValue, tint: .blue, busy: true)
-            }
-            return MachineStatus.vm(machines.listing(id), machines.session(id))
+            return MachineStatus.vm(id, in: machines)
         case .app(let key):
-            guard let p = machines.foreignProcesses.first(where: { $0.key == key }) else {
+            guard let p = machines.sampler.process(key) else {
                 return MachineStatus(text: "Stopped", tint: .secondary)
             }
             return p.isOtherUser ? MachineStatus(text: "Other user", tint: .secondary)
                                  : MachineStatus(text: "Running", tint: .green, since: p.startedAt)
-        }
-    }
-}
-
-/// What a row's status capsule says. Pure over the session/engine state.
-struct MachineStatus {
-    var text: String
-    var tint: Color
-    var since: Date? = nil
-    var busy = false
-    var help: String? = nil
-
-    @MainActor
-    static func engine(_ engine: EngineController, _ machines: MachineController) -> MachineStatus {
-        if machines.engineRunsElsewhere {
-            return MachineStatus(text: "Running", tint: .green,
-                                 since: machines.sampler.engineProcess?.startedAt,
-                                 help: "Running via velox start")
-        }
-        if let owner = engine.engineOwner {
-            return MachineStatus(text: owner.label, tint: .yellow, busy: true, help: owner.explanation)
-        }
-        switch engine.state {
-        case .running:
-            return MachineStatus(text: "Running", tint: .green, since: engine.startedAt)
-        case .starting, .stopping:
-            return MachineStatus(text: engine.state.label, tint: .yellow, busy: true)
-        case .failed(let message):
-            return MachineStatus(text: "Error", tint: .red, help: message)
-        default:
-            return MachineStatus(text: engine.state.label, tint: engine.state.tint)
-        }
-    }
-
-    @MainActor
-    static func vm(_ listing: MachineListing?, _ session: MachineSession?) -> MachineStatus {
-        guard let listing else { return MachineStatus(text: "Not found", tint: .secondary) }
-        switch listing.status {
-        case .notFound: return MachineStatus(text: "Not found", tint: .orange)
-        case .unreadable(let why): return MachineStatus(text: "Unreadable", tint: .orange, help: why)
-        case .mismatched: return MachineStatus(text: "Mismatched", tint: .orange)
-        case .ok: break
-        }
-        guard let session else { return MachineStatus(text: "Stopped", tint: .secondary) }
-        if !session.bundleExists { return MachineStatus(text: "Not found", tint: .orange) }
-        if session.lockedElsewhere { return MachineStatus(text: "In use", tint: .secondary,
-                                                          help: "In use by another app.") }
-        switch session.state {
-        case .stopped:
-            if let error = session.error { return MachineStatus(text: "Error", tint: .red, help: error) }
-            return MachineStatus(text: "Stopped", tint: .secondary)
-        case .suspended: return MachineStatus(text: "Suspended", tint: .indigo)
-        case .starting: return MachineStatus(text: "Starting…", tint: .yellow, busy: true)
-        case .running:
-            return MachineStatus(text: "Running", tint: .green, since: session.startedAt,
-                                 help: session.error)
-        case .paused: return MachineStatus(text: "Paused", tint: .yellow)
-        case .stopping:
-            return session.shutdownOverdue
-                ? MachineStatus(text: "Not responding", tint: .orange, help: "Force Stop to turn it off.")
-                : MachineStatus(text: "Shutting down…", tint: .yellow, busy: true)
-        case .saving: return MachineStatus(text: "Saving…", tint: .yellow, busy: true)
-        case .restoring: return MachineStatus(text: "Resuming…", tint: .yellow, busy: true)
-        case .installing:
-            switch session.installPhase {
-            case .downloading(let p?):
-                return MachineStatus(text: "Downloading \(Int(p * 100))%", tint: .blue, busy: true)
-            case .installing(let p) where p > 0:
-                return MachineStatus(text: "Installing \(Int(p * 100))%", tint: .blue, busy: true)
-            default:
-                return MachineStatus(text: "Preparing…", tint: .blue, busy: true)
-            }
         }
     }
 }
@@ -627,7 +545,22 @@ private struct MachineMetricCell: View {
             .foregroundStyle(live ? .primary : .secondary)
             .lineLimit(1)
             .truncationMode(.middle)
+            .help(metric == .location ? locationHelp : "")
     }
+
+    /// The full path behind a Location cell's `~` path.
+    private var locationHelp: String {
+        switch row {
+        case .engine: return engineDisk.path
+        case .vm(let id): return machines.listing(id)?.bundle.url.path ?? ""
+        case .app(let key): return machines.sampler.process(key)?.writableFiles.first ?? ""
+        }
+    }
+
+    private var engineDisk: URL { engine.activeWorkspace?.dataDiskURL ?? engine.config.dataDiskURL }
+
+    /// The configured vCPU count, while no live number is sampled.
+    private static func cores(_ n: Int) -> String { "\(n) \(n == 1 ? "core" : "cores")" }
 
     private var value: (String, Bool) {
         switch row {
@@ -637,19 +570,18 @@ private struct MachineMetricCell: View {
         }
     }
 
+    // `usage` is read only by the cells that show it: every other cell would otherwise depend
+    // on it and redraw on each sampler tick.
     private var engineValue: (String, Bool) {
-        let usage = machines.engineUsage
         switch metric {
-        case .cpu: return usage.map { (Self.percent($0.cpuPercent), true) }
-            ?? ("\(engine.config.cpuCount) CPU", false)
-        case .memory: return usage.map { (Format.bytes($0.memoryBytes), true) }
-            ?? (Format.bytes(UInt64(engine.config.memoryGiB) * MachineSpec.gib), false)
-        case .disk:
-            let gib = engine.activeWorkspace?.diskGiB ?? engine.config.diskGiB
-            return (Format.bytes(UInt64(gib) * MachineSpec.gib), false)
+        case .cpu: return machines.engineUsage.map { (Format.cpu($0.cpuPercent), true) }
+            ?? (Self.cores(engine.config.cpuCount), false)
+        case .memory: return machines.engineUsage.map { (Format.bytes($0.memoryBytes), true) }
+            ?? (Format.bytes(engine.configuredMemoryBytes), false)
+        case .disk: return (Format.bytes(engine.activeDiskBytes), false)
         case .ip: return ("—", false)
         case .location:
-            return ((engine.activeWorkspace?.dataDiskURL ?? engine.config.dataDiskURL).path, false)
+            return (Format.tildePath(engineDisk), false)
         case .owner: return ("Velox", false)
         }
     }
@@ -657,41 +589,35 @@ private struct MachineMetricCell: View {
     private func vmValue(_ id: String) -> (String, Bool) {
         guard let listing = machines.listing(id) else { return ("—", false) }
         guard let spec = listing.spec else {
-            return metric == .location ? (listing.bundle.url.path, false)
+            return metric == .location ? (Format.tildePath(listing.bundle.url), false)
                  : metric == .owner ? ("Velox", false) : ("—", false)
         }
-        let usage = machines.usage(id)
         switch metric {
-        case .cpu: return usage.map { (Self.percent($0.cpuPercent), true) } ?? ("\(spec.cpuCount) CPU", false)
-        case .memory: return usage.map { (Format.bytes($0.memoryBytes), true) }
+        case .cpu:
+            return machines.usage(id).map { (Format.cpu($0.cpuPercent), true) } ?? (Self.cores(spec.cpuCount), false)
+        case .memory: return machines.usage(id).map { (Format.bytes($0.memoryBytes), true) }
             ?? (Format.bytes(spec.memoryBytes), false)
-        case .disk: return (Format.bytes(spec.disks.reduce(0) { $0 + $1.sizeBytes }), false)
+        case .disk: return (Format.bytes(spec.totalDiskBytes), false)
         case .ip:
-            // "—" until the guest runs DHCP; a dimmed IP is an earlier boot's lease (S10).
+            // "—" until the guest runs DHCP; a dimmed IP is an earlier boot's lease.
             return machines.address(id).map { ($0.ip, $0.isLive) } ?? ("—", false)
-        case .location: return (listing.bundle.url.path, false)
+        case .location: return (Format.tildePath(listing.bundle.url), false)
         case .owner: return ("Velox", false)
         }
     }
 
     private func appValue(_ key: VMProcessKey) -> (String, Bool) {
-        guard let p = machines.foreignProcesses.first(where: { $0.key == key }) else { return ("—", false) }
-        // `usage` is read only by the cells that show it: every other cell would otherwise
-        // depend on it and redraw on each sampler tick.
+        guard let p = machines.sampler.process(key) else { return ("—", false) }
         switch metric {
         case .cpu:
-            return machines.sampler.usage[key].map { (Self.percent($0.cpuPercent), true) } ?? ("—", false)
+            return machines.sampler.usage[key].map { (Format.cpu($0.cpuPercent), true) } ?? ("—", false)
         case .memory:
             return machines.sampler.usage[key].map { (Format.bytes($0.memoryBytes), true) } ?? ("—", false)
         case .disk, .ip: return ("—", false)
         case .location: return (p.writableFiles.first ?? "—", false)
         case .owner:
-            return (machines.foreignMachine(key, resolvingOwnerApp: false)?.ownerLabel ?? p.owner.label(), false)
+            return (machines.foreignMachine(key)?.ownerLabel ?? p.owner.label(), false)
         }
-    }
-
-    static func percent(_ value: Double) -> String {
-        value < 10 ? String(format: "%.1f%%", value) : String(format: "%.0f%%", value)
     }
 }
 
@@ -700,10 +626,11 @@ private struct MachineMetricCell: View {
 /// A short summary of the selected row.
 private struct MachineInspector: View {
     let row: MachineRow?
+    /// The selected VM's session (`row` is `.vm`).
+    let session: MachineSession?
     let showEngineLogs: () -> Void
     @Environment(MachineController.self) private var machines
     @Environment(EngineController.self) private var engine
-    @Environment(\.openWindow) private var openWindow
     @Environment(\.openMachineSettings) private var openSettings
 
     var body: some View {
@@ -715,7 +642,7 @@ private struct MachineInspector: View {
         case .vm(let id):
             vmForm(id)
         case .app(let key):
-            if let p = machines.foreignProcesses.first(where: { $0.key == key }),
+            if let p = machines.sampler.process(key),
                let m = machines.foreignMachine(key) { appForm(p, m) }
             else { ContentUnavailableView("Not Running", systemImage: "desktopcomputer") }
         }
@@ -723,17 +650,16 @@ private struct MachineInspector: View {
 
     private var engineForm: some View {
         Form {
-            Section("Docker Engine") {
+            Section(VMConfiguration.engineDisplayLabel) {
                 LabeledContent("Status", value: MachineStatus.engine(engine, machines).text)
                 if let w = engine.activeWorkspace { LabeledContent("Workspace", value: w.name) }
                 LabeledContent("CPUs", value: "\(engine.config.cpuCount)")
-                LabeledContent("Memory", value: Format.bytes(UInt64(engine.config.memoryGiB) * MachineSpec.gib))
-                LabeledContent("Disk", value: Format.bytes(
-                    UInt64(engine.activeWorkspace?.diskGiB ?? engine.config.diskGiB) * MachineSpec.gib))
+                LabeledContent("Memory", value: Format.bytes(engine.configuredMemoryBytes))
+                LabeledContent("Disk", value: Format.bytes(engine.activeDiskBytes))
             }
             Section {
                 Button("Open Logs") { showEngineLogs() }
-                Button("Settings…") { openWindow(id: WindowID.settings) }
+                Button("Settings…") { AppPresence.openSettings() }
             }
         }
         .formStyle(.grouped)
@@ -742,10 +668,9 @@ private struct MachineInspector: View {
     @ViewBuilder
     private func vmForm(_ id: String) -> some View {
         if let listing = machines.listing(id), let spec = listing.spec {
-            let session = machines.session(id)
             Form {
                 Section(spec.name) {
-                    LabeledContent("Status", value: MachineStatus.vm(listing, session).text)
+                    LabeledContent("Status", value: MachineStatus.vm(id, in: machines).text)
                     LabeledContent("OS", value: spec.guest.displayName)
                     if let error = session?.error {
                         Text(error).font(.caption).foregroundStyle(.red)
@@ -757,17 +682,24 @@ private struct MachineInspector: View {
                 Section("Hardware") {
                     LabeledContent("CPUs", value: "\(spec.cpuCount)")
                     LabeledContent("Memory", value: Format.bytes(spec.memoryBytes))
-                    LabeledContent("Disk", value: Format.bytes(spec.disks.reduce(0) { $0 + $1.sizeBytes }))
+                    LabeledContent("Disk", value: Format.bytes(spec.totalDiskBytes))
                 }
                 Section("Network") {
-                    LabeledContent("Mode", value: Self.modeLabel(spec.network.mode))
-                    LabeledContent("MAC", value: spec.network.macAddress)
-                    LabeledContent("IP", value: machines.address(id)?.ip ?? "—")
+                    LabeledContent("Connection") { MachineConnectionLabel(network: spec.network) }
+                    LabeledContent("MAC Address") {
+                        Text(spec.network.macAddress).monospaced().textSelection(.enabled)
+                    }
+                    LabeledContent("IP Address") {
+                        let address = session?.address
+                        Text(address?.ip ?? "—")
+                            .monospaced().textSelection(.enabled)
+                            .foregroundStyle(address?.isLive == false ? .tertiary : .secondary)
+                    }
                 }
                 Section("Storage") {
-                    LabeledContent("Checkpoints", value: "\(session?.checkpointCount ?? 0)")
+                    LabeledContent("Checkpoints", value: session.map { "\($0.checkpointCount)" } ?? "—")
                     LabeledContent("Location") {
-                        Text(listing.bundle.url.deletingLastPathComponent().path)
+                        Text(Format.tildePath(listing.bundle.url.deletingLastPathComponent()))
                             .lineLimit(1).truncationMode(.middle)
                             .help(listing.bundle.url.path)
                     }
@@ -776,7 +708,7 @@ private struct MachineInspector: View {
                     Section("Notes") { Text(spec.notes).font(.callout) }
                 }
                 Section {
-                    Button("Open") { openWindow(id: WindowID.machine, value: MachineWindowTarget(machineID: id)) }
+                    Button("Open") { machines.openWindow(id) }
                     Button("Settings…") { openSettings?(id) }
                     if machines.sshCommand(id) != nil {
                         Button("Copy SSH Command") { machines.copySSHCommand(id) }
@@ -788,7 +720,8 @@ private struct MachineInspector: View {
             ContentUnavailableView {
                 Label(MachineStatus.vm(listing, nil).text, systemImage: "questionmark.square.dashed")
             } description: {
-                Text(listing.bundle.url.path).lineLimit(2).truncationMode(.middle)
+                Text(Format.tildePath(listing.bundle.url)).lineLimit(2).truncationMode(.middle)
+                    .help(listing.bundle.url.path)
             }
         } else {
             ContentUnavailableView("No Selection", systemImage: SidebarItem.machines.systemImage)
@@ -814,12 +747,42 @@ private struct MachineInspector: View {
         }
         .formStyle(.grouped)
     }
+}
 
-    private static func modeLabel(_ mode: MachineSpec.NetworkSpec.Mode) -> String {
-        switch mode {
-        case .nat: return "NAT"
-        case .vmnet: return "Network"
-        case .bridged: return "Bridged"
+/// NAT, the joined Velox network's name, or "Bridged · <interface>". The names are read off
+/// main (the network manifest, VZ's interface list), once per network setting.
+private struct MachineConnectionLabel: View {
+    let network: MachineSpec.NetworkSpec
+    @State private var name: String?
+
+    var body: some View {
+        Text(text)
+            .task(id: network) {
+                let network = self.network
+                let found = await Task.detached(priority: .utility) { Self.lookUp(network) }.value
+                if !Task.isCancelled { name = found }
+            }
+    }
+
+    private var text: String {
+        switch network.mode {
+        case .nat: return network.mode.displayName
+        case .vmnet: return name ?? network.mode.displayName
+        case .bridged:
+            guard let iface = name ?? network.bridgeInterface else { return network.mode.displayName }
+            return "\(network.mode.displayName) · \(iface)"
+        }
+    }
+
+    nonisolated private static func lookUp(_ network: MachineSpec.NetworkSpec) -> String? {
+        switch network.mode {
+        case .nat: return nil
+        case .vmnet:
+            guard let id = network.networkID else { return nil }
+            return (try? MachineNetworkStore.load())?.networks.first { $0.id == id }?.name
+        case .bridged:
+            guard let id = network.bridgeInterface else { return nil }
+            return BridgedNetworking.interfaces().first { $0.id == id }?.name
         }
     }
 }
@@ -827,7 +790,7 @@ private struct MachineInspector: View {
 // MARK: - Prompts
 
 extension View {
-    /// The VM prompts — Rename, Remove, Trash, Force Stop, Start a New List — and the failure
+    /// The VM prompts — Rename, Remove, Trash, Start a New List — and the failure
     /// alert, all driven by `MachinePanel`. Hosted by `RootView` on the always-present sidebar
     /// `List`, like `remoteHostPrompts`, so a failure raised while another pane is showing
     /// (a bad .veloxvm or velox:// link) appears at once. The New VM sheet has its own host
@@ -866,7 +829,7 @@ private struct MachinePanelPrompts: ViewModifier {
             } message: {
                 Text(message)
             }
-            .alert("Couldn't Complete", isPresented: Binding(
+            .alert("Action failed", isPresented: Binding(
                 get: { panel.error != nil }, set: { if !$0 { panel.error = nil } })) {
                 Button("OK", role: .cancel) { panel.error = nil }
             } message: {
@@ -883,7 +846,6 @@ private struct MachinePanelPrompts: ViewModifier {
         switch panel.prompt {
         case .delete(_, let name): return "Move “\(name)” to the Trash?"
         case .remove(_, let name): return "Remove “\(name)” from the list?"
-        case .forceStop(_, let name): return "Force stop “\(name)”?"
         case .resetList: return "Start a new VM list?"
         default: return ""
         }
@@ -893,7 +855,6 @@ private struct MachinePanelPrompts: ViewModifier {
         switch panel.prompt {
         case .delete: return "Its disks and checkpoints go with it."
         case .remove: return "The VM stays on disk."
-        case .forceStop: return "Unsaved work in the VM is lost."
         case .resetList: return "The old list is set aside. VMs stay on disk."
         default: return ""
         }
@@ -906,12 +867,6 @@ private struct MachinePanelPrompts: ViewModifier {
             Button("Move to Trash", role: .destructive) { Task { await controller.delete(id) } }
         case .remove(let id, _):
             Button("Remove") { Task { await controller.removeFromList(id) } }
-        case .forceStop(let id, _):
-            Button("Force Stop", role: .destructive) {
-                let session = controller.session(id)
-                panel.dismiss()
-                Task { await session?.forceStop() }
-            }
         case .resetList:
             Button("Start New List", role: .destructive) { Task { await controller.resetList() } }
         default:

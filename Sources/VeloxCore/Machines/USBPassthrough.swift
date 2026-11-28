@@ -8,25 +8,10 @@ import IOKit
 // `VZUSBPassthroughDevice` captures one into a running VM's xHCI controller. **Signed builds
 // only** — `AAUSBAccessoryManager` needs `com.apple.developer.accessory-access.usb`, which only a
 // provisioning profile grants. Unentitled, nothing here touches AccessoryAccess: the monitor stays
-// idle and `availability` carries "Requires signed build".
-//
-// Two pieces live here; the hot-plug itself belongs to `VMManager` (§10, one USB attach path):
-//  - `USBAccessoryMonitor` (main actor): the one listener for the process — the live device list,
-//    pushed by AccessoryAccess connect/disconnect events (§8, never an IORegistry poll).
-//  - `USBPassthrough` (any thread): the entitlement gate, `makeDevice(for:)` and the short error
-//    text. It never touches a `VZVirtualMachine`.
-//
-// The hot-plug lives in `VMManager` (Sources/VeloxCore/VM/VMManager.swift):
-//  - `attachUSB(accessory:completion:)` shares `attachUSB(diskImage:)`'s controller-pick +
-//    `controller.attach` body, with the device from `USBPassthrough.makeDevice(for:)`. Detach is
-//    the same `detachUSB(_:)`.
-//  - `VMManager` is the `VZUSBController.Delegate` of every controller (set in `makeMachine`, so
-//    each start/restore re-arms it) and forwards `usbPassthroughDeviceDidDisconnect` to
-//    `onUSBDisconnect(_:)`.
-// The GUI records what it attached per VM in `MachineUSBAttachments` (VeloxApp).
+// idle and `USBPassthrough.availability` carries `Entitlements.unsignedReason`.
 //
 // Hot-plugged devices are not part of a saved state, and a restore succeeds only with them left
-// out of the config (S2 2e): the caller records what it attached and re-attaches after resume.
+// out of the config (S2): the caller records what it attached and re-attaches after resume.
 
 // MARK: - Descriptor + identity
 
@@ -67,7 +52,7 @@ public struct USBDeviceDescriptor: Sendable, Equatable, Hashable {
 }
 
 /// One host USB device the monitor can see. `id` is the IORegistry entry id — unique while
-/// the device stays plugged in, new on every replug; persist a `USBDeviceMatch` instead.
+/// the device stays plugged in, new on every replug, so never persist it.
 public struct USBAccessoryInfo: Sendable, Equatable, Hashable, Identifiable {
     public let id: UInt64
     public let descriptor: USBDeviceDescriptor
@@ -89,43 +74,6 @@ public struct USBAccessoryInfo: Sendable, Equatable, Hashable, Identifiable {
     private static func clean(_ s: String?) -> String? {
         let t = s?.trimmingCharacters(in: .whitespaces) ?? ""
         return t.isEmpty ? nil : t
-    }
-
-    /// The remembered form of this device, for "attach when plugged in" / "attach at start".
-    public var match: USBDeviceMatch {
-        USBDeviceMatch(vendorID: descriptor.vendorID, productID: descriptor.productID,
-                       serialNumber: serialNumber, name: name)
-    }
-}
-
-/// A persisted reference to a USB device (stored in a VM's spec). Matches by vendor + product,
-/// and by serial number when the device has one — so two identical sticks stay distinct, and a
-/// replug (new registry id) is still the same device.
-public struct USBDeviceMatch: Codable, Sendable, Equatable, Hashable {
-    public var vendorID: UInt16
-    public var productID: UInt16
-    public var serialNumber: String?
-    /// Display only — shown while the device is unplugged. Never used for matching.
-    public var name: String?
-
-    public init(vendorID: UInt16, productID: UInt16, serialNumber: String? = nil, name: String? = nil) {
-        self.vendorID = vendorID; self.productID = productID
-        self.serialNumber = serialNumber; self.name = name
-    }
-
-    public func matches(_ info: USBAccessoryInfo) -> Bool {
-        guard info.descriptor.vendorID == vendorID, info.descriptor.productID == productID else {
-            return false
-        }
-        guard let serialNumber else { return true }
-        return info.serialNumber == serialNumber
-    }
-
-    /// The single plugged-in device this refers to, or nil when none or ambiguous (two
-    /// serial-less identical devices: attaching either would be a guess).
-    public func resolve(in devices: [USBAccessoryInfo]) -> USBAccessoryInfo? {
-        let hits = devices.filter(matches)
-        return hits.count == 1 ? hits[0] : nil
     }
 }
 
@@ -157,8 +105,10 @@ extension USBAccessoryInfo {
 
 /// The process's one AccessoryAccess listener: which host USB devices exist right now.
 ///
-/// `start()` registers (idempotent) and the list then follows connect/disconnect events; it
-/// does nothing on an unentitled build. AccessoryAccess allows one registration per listener
+/// Runs while `gate` is retained (`RetainGate`, §10): views showing the list retain it, and so
+/// does a VM with a passthrough device attached. The first retain registers, the list then
+/// follows connect/disconnect events, and the last release (after the gate's grace) stops and
+/// forgets it. Nothing registers on an unentitled build. AccessoryAccess allows one registration per listener
 /// and presents UI on the app's behalf, so use `shared`, from the regular (Dock) app only —
 /// not from the CLI. Logout / fast user switch disconnects every device and reconnects them
 /// on return; the list follows.
@@ -170,11 +120,6 @@ public final class USBAccessoryMonitor {
     public private(set) var devices: [USBAccessoryInfo] = []
     /// The last registration failure, short. Nil while healthy.
     public private(set) var lastError: String?
-    /// Registered with AccessoryAccess.
-    public private(set) var isListening = false
-
-    /// Allowed when the binary carries the AccessoryAccess entitlement.
-    public nonisolated var availability: MachineCapability { USBPassthrough.availability }
 
     @ObservationIgnored private var accessories: [UInt64: AAUSBAccessory] = [:]
     @ObservationIgnored private var infos: [UInt64: USBAccessoryInfo] = [:]
@@ -182,42 +127,49 @@ public final class USBAccessoryMonitor {
     /// Bumped on every start/stop, so a late callback from a previous registration is dropped.
     @ObservationIgnored private var generation = 0
 
+    /// Retain while the list is needed; `start`/`stop` follow the first retain and last release.
+    public let gate = RetainGate(onActive: { USBAccessoryMonitor.shared.start() },
+                                 onIdle: { USBAccessoryMonitor.shared.stop() })
+
     private init() {}
 
     /// Start listening. No-op when already listening or when not entitled.
-    public func start() {
-        guard listener == nil, availability.isAllowed else { return }
+    private func start() {
+        guard listener == nil, USBPassthrough.availability.isAllowed else { return }
         generation += 1
         let gen = generation
+        // The IORegistry lookups (`USBAccessoryInfo(accessory:)`) run on AccessoryAccess's
+        // callback queue; main only stores the result.
         let listener = Listener(
-            connect: { accessory in Self.onMain { $0.upsert(accessory, gen) } },
+            connect: { accessory in
+                guard let info = USBAccessoryInfo(accessory: accessory) else { return }
+                Self.onMain { $0.upsert([(accessory, info)], gen) }
+            },
             disconnect: { accessory in Self.onMain { $0.remove(accessory.registryID, gen) } })
         self.listener = listener
-        isListening = true
         // Empty criteria = every USB device.
         AAUSBAccessoryManager.shared.registerListener(listener, matchingCriteria: []) { existing, error in
+            let found = existing.compactMap { a in USBAccessoryInfo(accessory: a).map { (a, $0) } }
             Self.onMain { monitor in
                 guard monitor.generation == gen else { return }
                 if let error {
                     monitor.lastError = USBPassthrough.message(for: error)
                     monitor.listener = nil
-                    monitor.isListening = false
                     return
                 }
                 monitor.lastError = nil
-                for accessory in existing { monitor.upsert(accessory, gen) }
+                monitor.upsert(found, gen)
             }
         }
     }
 
     /// Stop listening and forget the list. Devices already captured by a VM stay attached.
-    public func stop() {
+    private func stop() {
         generation += 1
         if let listener {
             AAUSBAccessoryManager.shared.unregisterListener(listener) {}
         }
         listener = nil
-        isListening = false
         accessories = [:]
         infos = [:]
         devices = []
@@ -233,10 +185,12 @@ public final class USBAccessoryMonitor {
         DispatchQueue.main.async { MainActor.assumeIsolated { body(shared) } }
     }
 
-    private func upsert(_ accessory: AAUSBAccessory, _ gen: Int) {
-        guard gen == generation, let info = USBAccessoryInfo(accessory: accessory) else { return }
-        accessories[info.id] = accessory
-        infos[info.id] = info
+    private func upsert(_ found: [(AAUSBAccessory, USBAccessoryInfo)], _ gen: Int) {
+        guard gen == generation else { return }
+        for (accessory, info) in found {
+            accessories[info.id] = accessory
+            infos[info.id] = info
+        }
         publish()
     }
 
@@ -272,24 +226,18 @@ public final class USBAccessoryMonitor {
 
 // MARK: - Gate, device, errors (used by VMManager)
 
-/// The entitlement gate, device construction and error text for USB passthrough. Nothing here
-/// takes a `VZVirtualMachine`: the hot-plug itself is `VMManager`'s one USB attach path (§10),
-/// which owns the machine and its queue:
-///
-///     vmManager.attachUSB(accessory: monitor.accessory(for: id)!) { result in … }   // -> UUID
-///     vmManager.detachUSB(uuid) { … }
-///     vmManager.onUSBDisconnect { uuid in … }                                       // VZ delegate
-///
-/// `VMManager` builds the device with `makeDevice(for:)` and maps failures with
-/// `message(for:)`, so the gate and the wording live here once.
+/// Entitlement gate, device and error text; the hot-plug is `VMManager.attachUSB(accessory:)`.
 public enum USBPassthrough {
+    /// The VM has no xHCI controller to attach to (`VMManager.attachUSB` and VZ's own error).
+    public static let noControllerReason = "No USB controller."
+
     /// Allowed when the binary carries `com.apple.developer.accessory-access.usb`.
     public static var availability: MachineCapability {
         Entitlements.capability(for: .usbAccessory)
     }
 
     /// The VZ device that captures `accessory` (exclusive: the Mac loses it while attached).
-    /// Throws `VeloxError.machine` with a short reason — "Requires signed build." when the
+    /// Throws `VeloxError.machine` with a short reason — `Entitlements.unsignedReason` when the
     /// binary is not entitled, so an unsigned build never reaches AccessoryAccess. Thread-safe;
     /// `VMManager` calls it on its queue right before `VZUSBController.attach(device:)`.
     public static func makeDevice(for accessory: AAUSBAccessory) throws -> VZUSBPassthroughDevice {
@@ -309,11 +257,11 @@ public enum USBPassthrough {
         switch (e.domain, e.code) {
         case (AAErrorDomain, AAError.Code.accessoryNotAccessible.rawValue): return "In use by another app."
         case (AAErrorDomain, AAError.Code.invalidAccessoryState.rawValue): return "Device not ready."
-        case (AAErrorDomain, AAError.Code.accessoryListenerAlreadyRegistered.rawValue): return "Already listening."
+        case (AAErrorDomain, AAError.Code.accessoryListenerAlreadyRegistered.rawValue): return "Device busy. Try again."
         case (VZErrorDomain, VZError.Code.deviceAlreadyAttached.rawValue): return "Already attached."
         case (VZErrorDomain, VZError.Code.deviceInitializationFailure.rawValue): return "Device failed to attach."
         case (VZErrorDomain, VZError.Code.deviceNotFound.rawValue): return "Device not found."
-        case (VZErrorDomain, VZError.Code.usbControllerNotFound.rawValue): return "No USB controller"
+        case (VZErrorDomain, VZError.Code.usbControllerNotFound.rawValue): return noControllerReason
         default:
             if let v = error as? VeloxError { return v.description }
             return e.localizedDescription

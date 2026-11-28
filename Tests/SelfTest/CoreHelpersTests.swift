@@ -11,6 +11,28 @@ import VeloxCore
     storageHelperTests()
     pathAndLockHelperTests()
     downloaderTests()
+    percentThrottleTests()
+    updaterRefusalTests()
+}
+
+@MainActor private func updaterRefusalTests() {
+    section("Updater CLI apply refusal")
+    equal(Updater.cliApplyRefusal(appRunning: true, veloxVMRunning: true),
+          "Velox is running. Update from the app.", "the app wins")
+    equal(Updater.cliApplyRefusal(appRunning: false, veloxVMRunning: true),
+          "Velox VMs are running. Shut them down first.", "running VMs refuse")
+    equal(Updater.cliApplyRefusal(appRunning: false, veloxVMRunning: false), nil, "nothing running: allowed")
+}
+
+@MainActor private func percentThrottleTests() {
+    section("PercentThrottle")
+    var t = PercentThrottle()
+    equal(t.step(0), 0, "first value reports")
+    check(t.step(0.004) == nil, "same whole percent: nothing")
+    equal(t.step(0.017), 0.01, "a new percent reports, rounded down")
+    check(t.step(0.019) == nil, "…once")
+    equal(t.step(1.5), 1, "clamped to 1")
+    check(t.step(1) == nil, "100 % reports once")
 }
 
 // MARK: - Engine VM configuration pin
@@ -137,7 +159,7 @@ import VeloxCore
     check(VMConfiguration.validMAC("03:11:22:33:44:55") == nil, "a multicast MAC is refused")
     check(VMConfiguration.validMAC("nope") == nil, "garbage is refused")
 
-    let rosetta = VMConfiguration.rosettaShareDevice(tag: "rosetta")
+    let rosetta = VMConfiguration.rosettaShareDevice()
     check((rosetta != nil) == (VZLinuxRosettaDirectoryShare.availability == .installed),
           "rosettaShareDevice exists exactly where Rosetta is installed")
 }
@@ -337,7 +359,12 @@ private final class TinyHTTPServer: @unchecked Sendable {
     let url = URL(string: "http://127.0.0.1:\(server.port)/file")!
     let dest = base.appendingPathComponent("file.bin")
     let partial = Downloader.partialURL(for: dest)
-    let validator = partial.appendingPathExtension("validator")
+    let validator = Downloader.validatorURL(for: dest)
+    equal(validator.lastPathComponent, "file.bin.partial.validator", "validator sits beside the partial")
+    for file in [dest, partial, validator] {
+        equal(Downloader.owner(of: file), dest, "\(file.lastPathComponent) belongs to dest")
+    }
+    equal(Downloader.owner(of: dest.appendingPathExtension("lock")), nil, "a lock file has no owner")
 
     // Fresh download.
     check(Downloader.downloadBlocking(from: url, to: dest, userAgent: "velox-selftest") == nil,
@@ -375,7 +402,7 @@ private final class TinyHTTPServer: @unchecked Sendable {
     let missing = base.appendingPathComponent("missing.bin")
     let failure = Downloader.downloadBlocking(from: URL(string: "http://127.0.0.1:\(server.port)/nope")!,
                                               to: missing, userAgent: "velox-selftest")
-    check(failure?.localizedDescription.contains("404") == true, "a 404 is reported")
+    check(failure?.localizedDescription == "File not available.", "a 404 is reported")
     check(!fm.fileExists(atPath: missing.path), "…and nothing appears at dest")
 
     // One writer per dest: while `<dest>.lock` is held (another download), a second call fails

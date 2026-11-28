@@ -81,6 +81,10 @@ public enum Paths {
     public static var machineLock: URL {
         root.appendingPathComponent("machines.lock")
     }
+    /// The vmnet network manifest. Global (not per workspace): VMs aren't workspace-scoped.
+    static var machineNetworkManifest: URL { root.appendingPathComponent("networks.json") }
+    /// Its own lock, like `machineLock`: editing networks never blocks editing the VM list.
+    static var machineNetworkLock: URL { root.appendingPathComponent("networks.lock") }
     /// Downloaded macOS restore images (`.ipsw`), kept for reuse across installs. Owned by
     /// `MacInstaller` (one image kept, backup-excluded, size/clear for Settings) — go through it.
     public static var ipswCache: URL {

@@ -22,7 +22,7 @@ extension CheckpointKind: Codable {}
 ///
 /// The Disk column never sums checkpoints: clones double-count (`Workspace.allocatedBytes`).
 public struct MachineCheckpoint: Codable, Sendable, Equatable, Identifiable, Hashable {
-    /// 8 hex chars (`MachineSpec.newID`); also the folder name.
+    /// 8 hex chars (`ShortID`); also the folder name.
     public let id: String
     public var name: String
     public let created: Date
@@ -43,7 +43,7 @@ public struct MachineCheckpoint: Codable, Sendable, Equatable, Identifiable, Has
         self.name = name
         // Whole seconds, like `MachineSpec.created`: ISO-8601 has no fractions, so a checkpoint
         // compares equal to itself after a round trip.
-        self.created = Date(timeIntervalSince1970: created.timeIntervalSince1970.rounded(.down))
+        self.created = created.wholeSeconds
         self.kind = kind
         self.fingerprint = fingerprint
         self.diskIDs = diskIDs
@@ -78,24 +78,6 @@ extension MachineBundle {
     public func checkpointLayout(id: String) -> CheckpointLayout {
         CheckpointLayout(directory: checkpointDirectory(id: id))
     }
-
-    /// Where `saveMachineStateTo` writes during a Suspend. `MachineSnapshots.commitSavedState`
-    /// publishes it as `savedStateURL` only once it is complete and fingerprinted, so a crash
-    /// mid-save never leaves a torn `Suspended.vzvmsave` that a resume would trust.
-    public var savedStateStagingURL: URL {
-        url.appendingPathComponent("Suspended-saving.vzvmsave")
-    }
-
-    /// A checkpoint still being taken (`Checkpoints/<id>.tmp/`). Never listed; swept on open.
-    fileprivate func stagingCheckpointDirectory(id: String) -> URL {
-        checkpointsDirectory.appendingPathComponent("\(id).tmp", isDirectory: true)
-    }
-
-    /// Serializes checkpoint delete against a revert's check-then-journal (across processes).
-    /// Not a valid checkpoint id, so `list` and `sweep` never see it.
-    fileprivate var checkpointsLockURL: URL {
-        checkpointsDirectory.appendingPathComponent(".lock")
-    }
 }
 
 // MARK: - Snapshots
@@ -107,7 +89,7 @@ extension MachineBundle {
 ///
 /// Consistency (spike S3, 70/70): **pause + `clonefile` is a consistent disk**. `F_FULLFSYNC`
 /// adds host-power-loss durability only. Every clone goes through the one
-/// `Storage.cloneDataDisk`, every flush through `Storage.fullFsync` / `Storage.publishFile`
+/// `Storage.cloneDataDisk`, every flush through `Storage.flush` / `Storage.publishFile`
 /// (§10: no second flush or clone helper here). Clones are always `requireClone: true` — a
 /// volume without APFS clones gets an error, never a silent full copy (check `canCheckpoint`
 /// first and disable the UI). A saved state is published by rename, never cloned, so Suspend
@@ -115,7 +97,7 @@ extension MachineBundle {
 ///
 /// **Pause cost:** `captureDisks` (VM paused) clones with `flush: .after` — the clone alone,
 /// 0.1–0.45 ms per disk. Every host flush (the clones, the saved RAM, config, metadata) runs in
-/// `commit()`, after the resume (plan item 17).
+/// `commit()`, after the resume, so the pause never waits on the disk.
 ///
 /// ## Taking a checkpoint
 /// - VM off: `create(in:name:)` does everything.
@@ -151,7 +133,7 @@ public enum MachineSnapshots {
         guard let names = try? fm.contentsOfDirectory(atPath: bundle.checkpointsDirectory.path)
         else { return [] }
         let all = names.compactMap { name -> MachineCheckpoint? in
-            guard MachineSpec.isValidID(name) else { return nil }
+            guard ShortID.isValid(name) else { return nil }
             return try? readMetadata(bundle.checkpointLayout(id: name))
         }
         return all.sorted { ($0.created, $0.id) < ($1.created, $1.id) }
@@ -159,7 +141,7 @@ public enum MachineSnapshots {
 
     /// One committed checkpoint, or `nil`.
     public static func checkpoint(id: String, in bundle: MachineBundle) -> MachineCheckpoint? {
-        guard MachineSpec.isValidID(id) else { return nil }
+        guard ShortID.isValid(id) else { return nil }
         return try? readMetadata(bundle.checkpointLayout(id: id))
     }
 
@@ -241,11 +223,11 @@ public enum MachineSnapshots {
             // storage / NVRAM exist only for some guests (absent = nothing to flush).
             let required = spec.disks.map { staging.diskURL(id: $0.id) } + [staging.configURL]
             for url in required where Storage.flush(url) != .flushed {
-                throw VeloxError.machine("Couldn't flush \(url.lastPathComponent).")
+                throw Self.saveFailed("flush \(url.lastPathComponent)")
             }
             for url in [staging.auxiliaryStorageURL, staging.nvramURL]
             where Storage.flush(url) == .failed {
-                throw VeloxError.machine("Couldn't flush \(url.lastPathComponent).")
+                throw Self.saveFailed("flush \(url.lastPathComponent)")
             }
             if kind == .live, !fm.fileExists(atPath: staging.stateURL.path) {
                 guard fm.fileExists(atPath: stateURL.path) else {
@@ -260,13 +242,17 @@ public enum MachineSnapshots {
             Storage.fsyncDirectory(staging.disksDirectory)
             Storage.fsyncDirectory(staging.directory)
             guard Darwin.rename(staging.directory.path, layout.directory.path) == 0 else {
-                let err = errno
-                throw VeloxError.machine("Couldn't save the checkpoint: "
-                                         + String(cString: strerror(err)) + ".")
+                throw Self.saveFailed("rename \(staging.directory.lastPathComponent)")
             }
             Storage.fsyncDirectory(bundle.checkpointsDirectory)
             Log.info("machine: checkpoint \(id) (\(kind.rawValue)) of \(bundle.url.lastPathComponent)")
             return meta
+        }
+
+        /// The one checkpoint-save error; the failing step and errno go to the log.
+        private static func saveFailed(_ step: String) -> VeloxError {
+            Log.warn("machine: checkpoint save couldn't \(step): \(Storage.errnoText())")
+            return VeloxError.machine("Couldn't save the checkpoint.")
         }
 
         /// Throw the staging folder away (a failed save or clone). Safe to call twice.
@@ -286,37 +272,52 @@ public enum MachineSnapshots {
         _ = runLock
         // A torn revert leaves disks, NVRAM and config from two points in time; cloning that
         // would commit it as a valid checkpoint. Booting the VM finishes the revert first.
-        if hasPendingRevert(bundle) {
-            throw VeloxError.machine("Revert pending. Open the VM first.")
-        }
+        try refusePendingRevert(bundle)
         let spec = try bundle.loadSpec()
         guard canCheckpoint(bundle) else {
-            throw VeloxError.machine("This volume can't clone disks instantly.")
+            throw VeloxError.machine(cloneUnsupportedReason)
         }
         let fm = FileManager.default
-        var id = MachineSpec.newID()
+        var id = ShortID.make()
         while fm.fileExists(atPath: bundle.checkpointDirectory(id: id).path)
                 || fm.fileExists(atPath: bundle.stagingCheckpointDirectory(id: id).path) {
-            id = MachineSpec.newID()
+            id = ShortID.make()
         }
         var label = MachineSpec.normalized(name)
-        if label.isEmpty { label = "Checkpoint \(list(in: bundle).count + 1)" }
+        if label.isEmpty { label = defaultCheckpointName(taken: list(in: bundle).map(\.name)) }
         let staging = CheckpointLayout(directory: bundle.stagingCheckpointDirectory(id: id))
         try fm.createDirectory(at: staging.directory, withIntermediateDirectories: true)
         return PendingCheckpoint(bundle: bundle, id: id, name: label, kind: kind, spec: spec,
                                  created: Date(), staging: staging)
     }
 
-    /// A powered-off checkpoint in one call: takes the run lock (so no VM can start from the
-    /// bundle meanwhile), clones, commits. Throws `.machineInUse` while the VM runs.
+    /// A checkpoint of a VM that isn't running, in one call. Holds the run lock throughout, so
+    /// nothing can boot the bundle mid-clone; throws `.machineInUse` while the VM runs. A
+    /// suspended VM's state is cloned with its disks (`.live`); a saved state that no longer
+    /// fits is discarded by `resumePlan` and the checkpoint is a powered-off one.
     @discardableResult
     public static func create(in bundle: MachineBundle, name: String = "") throws -> MachineCheckpoint {
         let spec = try bundle.loadSpec()
         let lock = try bundle.acquireRunLock(name: spec.name)
         defer { lock.release() }
-        let pending = try prepare(in: bundle, name: name, kind: .poweredOff, holding: lock)
+        var savedState: URL?
+        if bundle.hasSavedState {
+            switch resumePlan(bundle, spec: spec) {
+            case .restore(let url): savedState = url
+            // Still there: a powered-off checkpoint would revert to disks it doesn't fit.
+            case .discardFailed(let reason): throw VeloxError.machine(reason)
+            case .coldBoot, .discarded: break
+            }
+        }
+        let pending = try prepare(in: bundle, name: name,
+                                  kind: savedState == nil ? .poweredOff : .live, holding: lock)
         do {
+            if let savedState {
+                // A clone, never a move: the suspended state stays for the next Start.
+                try clone(savedState, to: pending.stateURL, flush: .after)
+            }
             try pending.captureDisks()
+            copyThumbnail(from: bundle.thumbnailURL, to: pending.thumbnailURL)
             return try pending.commit()
         } catch {
             pending.abandon()
@@ -324,14 +325,25 @@ public enum MachineSnapshots {
         }
     }
 
+    /// Replace `target` with a copy of the PNG at `source`; nothing when there is none. Best
+    /// effort: a thumbnail is cosmetic.
+    public static func copyThumbnail(from source: URL, to target: URL) {
+        let fm = FileManager.default
+        guard fm.fileExists(atPath: source.path) else { return }
+        try? fm.removeItem(at: target)
+        try? fm.copyItem(at: source, to: target)
+    }
+
     // MARK: Renaming / deleting
 
-    /// Rename a checkpoint (durable metadata rewrite). Empty names are refused.
+    /// Rename a checkpoint (durable metadata rewrite). Names follow `MachineSpec.validateName`.
+    /// Under the checkpoints lock, so it can't race a delete or a Move's copy.
     @discardableResult
     public static func rename(_ id: String, to name: String,
                               in bundle: MachineBundle) throws -> MachineCheckpoint {
-        let label = MachineSpec.normalized(name)
-        guard !label.isEmpty else { throw VeloxError.machine("Name can't be empty.") }
+        let label = try MachineSpec.validateName(name)
+        let lock = try checkpointsLock(bundle)
+        defer { lock.release() }
         guard var meta = checkpoint(id: id, in: bundle) else {
             throw VeloxError.machine("Checkpoint not found.")
         }
@@ -350,7 +362,7 @@ public enum MachineSnapshots {
     /// refused) or finds the checkpoint gone before journaling (the revert is refused). Never a
     /// journal naming a deleted checkpoint.
     public static func delete(_ id: String, in bundle: MachineBundle) throws {
-        guard MachineSpec.isValidID(id) else { throw VeloxError.machine("Checkpoint not found.") }
+        guard ShortID.isValid(id) else { throw VeloxError.machine("Checkpoint not found.") }
         let lock = try checkpointsLock(bundle)
         defer { lock.release() }
         if let journal = readJournal(bundle), journal.checkpointID == id {
@@ -362,9 +374,7 @@ public enum MachineSnapshots {
         let doomed = bundle.checkpointsDirectory.appendingPathComponent(".\(id).deleting")
         try? fm.removeItem(at: doomed)
         guard Darwin.rename(dir.path, doomed.path) == 0 else {
-            let err = errno
-            throw VeloxError.machine("Couldn't delete the checkpoint: "
-                                     + String(cString: strerror(err)) + ".")
+            throw VeloxError.machine("Couldn't delete the checkpoint: \(Storage.errnoText()).")
         }
         Storage.fsyncDirectory(bundle.checkpointsDirectory)
         try? fm.removeItem(at: doomed)
@@ -375,8 +385,8 @@ public enum MachineSnapshots {
     /// What a revert left behind, for the caller to boot from.
     public struct RevertOutcome: Sendable, Equatable {
         public let checkpoint: MachineCheckpoint
-        /// The spec now in `config.json`: the checkpoint's hardware, the current name, notes,
-        /// icon and view settings. Build the new VZ configuration from this.
+        /// The spec now in `config.json`: the checkpoint's hardware, the current name, notes
+        /// and view settings. Build the new VZ configuration from this.
         public let spec: MachineSpec
         /// Restore from this, then resume. `nil` → cold boot. Never unlink it: checkpoint
         /// states are reusable (S2b reverted twice from one).
@@ -408,7 +418,7 @@ public enum MachineSnapshots {
         let lock = runLock == nil ? try bundle.acquireRunLock(name: current.name) : nil
         defer { lock?.release() }
         guard canCheckpoint(bundle) else {
-            throw VeloxError.machine("This volume can't clone disks instantly.")
+            throw VeloxError.machine(cloneUnsupportedReason)
         }
         // Check and journal under the checkpoints lock (see `delete`): a journal that can't
         // complete would wedge the bundle. Once journaled, delete refuses this checkpoint.
@@ -464,6 +474,11 @@ public enum MachineSnapshots {
         FileManager.default.fileExists(atPath: bundle.revertJournalURL.path)
     }
 
+    /// Refuse a disk or checkpoint mutation while a revert is unfinished: booting finishes it.
+    static func refusePendingRevert(_ bundle: MachineBundle) throws {
+        if hasPendingRevert(bundle) { throw VeloxError.machine("Revert pending. Open the VM first.") }
+    }
+
     private static func runRevert(_ bundle: MachineBundle, meta: MachineCheckpoint) throws
         -> RevertOutcome {
         let fm = FileManager.default
@@ -488,8 +503,7 @@ public enum MachineSnapshots {
                 // `clone` flushed the (checkpoint) source first; the rename is made durable by
                 // the directory fsyncs below.
                 guard Darwin.rename(tmp.path, live.path) == 0 else {
-                    let err = errno
-                    throw VeloxError.machine("Couldn't revert: " + String(cString: strerror(err)) + ".")
+                    throw VeloxError.machine("Couldn't revert: \(Storage.errnoText()).")
                 }
             } else if meta.diskIDs.contains(where: { bundle.diskURL(id: $0) == live }) {
                 throw VeloxError.machine("Checkpoint is missing a disk.")
@@ -505,12 +519,7 @@ public enum MachineSnapshots {
         // since the caller first read the spec isn't reverted.
         let spec = try bundle.updateSpec { current in
             var merged = saved
-            merged.name = current.name
-            merged.notes = current.notes
-            merged.icon = current.icon
-            merged.capturesSystemKeys = current.capturesSystemKeys
-            merged.display.autoResize = current.display.autoResize
-            merged.timeMachineExcluded = current.timeMachineExcluded
+            merged.adoptViewFields(from: current)
             merged.firstBootedAt = current.firstBootedAt ?? saved.firstBootedAt
             merged.installCompletedAt = current.installCompletedAt ?? saved.installCompletedAt
             merged.lastBooted = current.lastBooted
@@ -627,15 +636,28 @@ public enum MachineSnapshots {
 
     // MARK: Helpers
 
+    /// Why a checkpoint or revert is refused on a volume without APFS clones.
+    public static let cloneUnsupportedReason = Storage.cloneUnsupportedReason
+
+    /// "Checkpoint N" with the smallest N ≥ 1 not in `taken`, so deleting one and taking
+    /// another never repeats a name still listed.
+    static func defaultCheckpointName(taken: [String]) -> String {
+        let used = Set(taken)
+        var n = 1
+        while used.contains("Checkpoint \(n)") { n += 1 }
+        return "Checkpoint \(n)"
+    }
+
     /// `Storage.cloneDataDisk` with no full-copy fallback (§10: the one clone path). The only
-    /// clone call in this file. `.after`: the caller `Storage.fullFsync`s the clone later.
+    /// clone call in this file. `.after`: the caller `Storage.flush`es the clone later.
     static func clone(_ src: URL, to dst: URL, flush: Storage.CloneFlush = .before) throws {
         try Storage.cloneDataDisk(from: src, to: dst, requireClone: true, flush: flush)
     }
 
     /// The bundle's checkpoints lock (short-lived `FileLock`, not `run.lock`: delete must work
-    /// while the VM runs).
-    private static func checkpointsLock(_ bundle: MachineBundle) throws -> FileLock {
+    /// while the VM runs). Serializes rename and delete against a revert's check-then-journal
+    /// and a Move's copy, across processes. Lock order: `run.lock` → `config.lock` → this.
+    static func checkpointsLock(_ bundle: MachineBundle) throws -> FileLock {
         try FileManager.default.createDirectory(at: bundle.checkpointsDirectory,
                                                 withIntermediateDirectories: true)
         return try FileLock(at: bundle.checkpointsLockURL, what: "checkpoint list")
@@ -649,7 +671,7 @@ public enum MachineSnapshots {
     private static func readJournal(_ bundle: MachineBundle) -> RevertJournal? {
         guard let data = try? Data(contentsOf: bundle.revertJournalURL),
               let journal = try? JSONManifest.decoder.decode(RevertJournal.self, from: data),
-              MachineSpec.isValidID(journal.checkpointID) else { return nil }
+              ShortID.isValid(journal.checkpointID) else { return nil }
         return journal
     }
 

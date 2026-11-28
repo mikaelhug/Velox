@@ -176,7 +176,7 @@ private struct GeneralPane: View {
     private var updateControls: some View {
         HStack(spacing: 8) {
             if engine.availableUpdate?.isUpdateAvailable == true {
-                Text(engine.availableUpdate?.message ?? "Update available")
+                Text(engine.updateMessage ?? "Update available")
                     .foregroundStyle(.secondary)
                 Button(engine.updateInProgress ? "Updating…" : "Update Now") {
                     engine.applyUpdate()
@@ -185,7 +185,7 @@ private struct GeneralPane: View {
                 .controlSize(.small)
                 .disabled(engine.updateInProgress)
             } else {
-                Text(engine.availableUpdate?.message ?? "Up to date")
+                Text(engine.updateMessage ?? "Up to date")
                     .foregroundStyle(.secondary)
                 Button(engine.checkingForUpdate ? "Checking…" : "Check Now") {
                     Task { await engine.checkForUpdates() }
@@ -244,11 +244,7 @@ private struct MachinesSettingsSection: View {
         }
     }
 
-    private var folderLabel: String {
-        let path = config.machineFolderURL.path
-        let home = FileManager.default.homeDirectoryForCurrentUser.path
-        return path.hasPrefix(home + "/") ? "~" + path.dropFirst(home.count) : path
-    }
+    private var folderLabel: String { Format.tildePath(config.machineFolderURL) }
 
     /// The default location reads as `nil`, so moving `~/.velox` later still follows it.
     private func setFolder(_ url: URL) {
@@ -258,7 +254,7 @@ private struct MachinesSettingsSection: View {
     }
 }
 
-/// Settings → Virtual Machines: the IPSW cache's size and a Clear button. Both go through
+/// Settings → General → Virtual Machines: the IPSW cache's size and a Clear button. Both go through
 /// `MacInstaller` (the cache's one owner), which skips images an install or download is using.
 /// Read off the main thread on appear and after a clear — no timer (§8).
 private struct RestoreImageCacheRow: View {
@@ -268,7 +264,7 @@ private struct RestoreImageCacheRow: View {
     var body: some View {
         LabeledContent("macOS images") {
             HStack(spacing: 8) {
-                Text(bytes.map { ByteCountFormatter.string(fromByteCount: $0, countStyle: .file) } ?? "—")
+                Text(bytes.map(Format.bytes) ?? "—")
                     .foregroundStyle(.secondary)
                     .monospacedDigit()
                 Button("Clear") { clear() }
@@ -329,7 +325,7 @@ private struct ResourcesPane: View {
             }
             Section {
                 IntSlider(value: activeDiskGiB, range: Workspace.minDiskGiB...diskUpperGiB,
-                          step: diskUpperGiB > 512 ? 64 : 8, unit: "GB")
+                          step: IntSlider.diskStep(upper: diskUpperGiB), unit: "GB")
                 if let workspace = engine.activeWorkspace {
                     DiskUsageRow(allocatedGiB: workspace.diskGiB,
                                  dataDiskURL: workspace.dataDiskURL)
@@ -359,10 +355,7 @@ private struct ResourcesPane: View {
         // mid-drag, which moved the slider out from under the cursor and broke it.
         .safeAreaInset(edge: .bottom) {
             if engine.needsRestart {
-                RestartBanner()
-                    .padding(.horizontal, 20).padding(.vertical, 12)
-                    .background(.bar)
-                    .overlay(alignment: .top) { Divider() }
+                RestartBanner(edge: .bottom)
             }
         }
     }
@@ -425,8 +418,7 @@ private struct DiskUsageRow: View {
 
     private var usageText: String {
         guard let usedBytes else { return "—" }
-        let used = ByteCountFormatter.string(fromByteCount: usedBytes, countStyle: .file)
-        return "\(used) of \(allocatedGiB) GB"
+        return "\(Format.bytes(usedBytes)) of \(allocatedGiB) GB"
     }
 
     private func refresh() {
@@ -449,7 +441,7 @@ private struct NestedVirtualizationSection: View {
         } footer: {
             Text(supported
                  ? "Exposes /dev/kvm to containers. Applies after restart."
-                 : "Requires Apple M3 or later.")
+                 : SettingsHint.nestedVirtualizationUnsupported)
         }
     }
 }
@@ -489,8 +481,7 @@ private struct FileSharingPane: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
             if engine.needsRestart {
-                RestartBanner().padding(12)
-                Divider()
+                RestartBanner(edge: .top)
             }
             List {
                 Section {
@@ -559,3 +550,16 @@ struct SettingsView_Previews: PreviewProvider {
     }
 }
 #endif
+
+/// "Changes apply after restart" banner with a Restart Engine button.
+private struct RestartBanner: View {
+    let edge: VerticalEdge
+    @Environment(EngineController.self) private var engine
+    var body: some View {
+        BannerView(text: "Changes apply after the engine restarts.",
+                   systemImage: "exclamationmark.triangle.fill", tint: .orange, edge: edge) {
+            Button("Restart Engine") { Task { await engine.restart() } }
+                .disabled(engine.state.isBusy)
+        }
+    }
+}

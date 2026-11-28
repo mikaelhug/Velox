@@ -11,7 +11,6 @@ import VeloxCore
 /// This Mac and works with the engine stopped.
 struct MachinesSection: View {
     @Environment(MachineController.self) private var machines
-    @Environment(EngineController.self) private var engine
 
     var body: some View {
         Section {
@@ -21,9 +20,7 @@ struct MachinesSection: View {
             HStack(spacing: 4) {
                 Text("Virtualization")
                 Spacer(minLength: 8)
-                SidebarAddButton(help: "New VM") {
-                    machines.panel.beginNew(folder: engine.config.machineFolderURL)
-                }
+                SidebarAddButton(help: "New VM") { machines.beginNew() }
             }
             .padding(.trailing, 8)
         }

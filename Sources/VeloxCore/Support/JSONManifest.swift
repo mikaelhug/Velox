@@ -146,3 +146,12 @@ enum JSONManifest {
 protocol RevisionedManifest: Codable {
     var revision: Int { get set }
 }
+
+extension Date {
+    /// This date truncated to whole seconds. The manifest coder writes ISO-8601 without
+    /// fractions, so a value stamped with this compares equal to itself after a save/load
+    /// round trip.
+    public var wholeSeconds: Date {
+        Date(timeIntervalSince1970: timeIntervalSince1970.rounded(.down))
+    }
+}

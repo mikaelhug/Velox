@@ -8,24 +8,50 @@ import VeloxCore
 // invariant, new identity for a copy, crash-safe cross-volume move) lives in
 // `MachineOperations`; this file only asks the user and runs those calls off the main actor.
 
-/// The file operations in flight, by VM id — so a row reads "Copying…" and its menus stay
+/// The file operations in flight, by VM id — so a row reads "Copying 40%" and its menus stay
 /// disabled while a cross-volume copy runs (minutes, not milliseconds).
 @MainActor
 @Observable
 final class MachineFileJobs {
     static let shared = MachineFileJobs()
-    enum Kind: String { case duplicating = "Copying…", moving = "Moving…" }
+    enum Kind: String {
+        case duplicating = "Copying…", moving = "Moving…"
+        /// "Copying": the label without its ellipsis, for "Copying 40%".
+        var verb: String { String(rawValue.dropLast()) }
+    }
     private(set) var busy: [String: Kind] = [:]
+    /// 0…1 by VM id, once the copy reports any.
+    private(set) var progress: [String: Double] = [:]
     /// Latched by the quit path once it commits to terminating: a copy started now would be
     /// killed mid-way by that reply, stranding the partial copy the quit guard exists for.
     var closed = false
 
-    func run<T: Sendable>(_ id: String, _ kind: Kind,
-                          _ work: @escaping @Sendable () throws -> T) async throws -> T {
-        busy[id] = kind
-        defer { busy[id] = nil }
-        return try await Task.detached(priority: .userInitiated) { try work() }.value
+    /// "Copying…", then "Copying 40%"; nil when nothing runs for `id`.
+    func label(_ id: String) -> String? {
+        guard let kind = busy[id] else { return nil }
+        return progress[id].map { "\(kind.verb) \(Format.percent($0))" } ?? kind.rawValue
     }
+
+    func run<T: Sendable>(_ id: String, _ kind: Kind,
+                          _ work: @escaping @Sendable (@escaping MachineOperations.Progress) throws -> T)
+        async throws -> T {
+        busy[id] = kind
+        defer { busy[id] = nil; progress[id] = nil }
+        // At most one report per percent; one landing after the job ended is dropped.
+        let report: MachineOperations.Progress = { fraction in
+            Task { @MainActor in
+                if self.busy[id] == kind { self.progress[id] = fraction }
+            }
+        }
+        return try await Task.detached(priority: .userInitiated) { try work(report) }.value
+    }
+}
+
+extension UTType {
+    /// A Linux install or live ISO.
+    static let isoImage = UTType(filenameExtension: "iso") ?? .diskImage
+    /// A macOS restore image.
+    static let ipsw = UTType(filenameExtension: "ipsw") ?? .data
 }
 
 extension MachineController {
@@ -34,16 +60,16 @@ extension MachineController {
 
     /// Duplicate a stopped VM next to itself. Instant on APFS; otherwise asks first.
     func duplicate(_ id: String) async {
-        guard fileJobsOpen, capabilities(id).duplicate.isAllowed, MachineFileJobs.shared.busy[id] == nil,
-              let name = session(id)?.name else { return }
+        guard let session = session(id), session.capabilities.duplicate.isAllowed else { return }
+        let name = session.name
         let instant = (try? await Task.detached { try MachineOperations.duplicateIsInstant(id: id) }.value) ?? false
         if !instant, !Self.confirm("Duplicate “\(name)”?", "Full copy. This can take a while.", "Duplicate") {
             return
         }
-        guard fileJobsOpen, MachineFileJobs.shared.busy[id] == nil else { return }
+        guard session.capabilities.duplicate.isAllowed else { return }
         do {
             _ = try await MachineFileJobs.shared.run(id, .duplicating) {
-                try MachineOperations.duplicate(id: id).url
+                try MachineOperations.duplicate(id: id, progress: $0).url
             }
         } catch {
             panel.fail(VeloxError.describe(error))
@@ -53,8 +79,7 @@ extension MachineController {
 
     /// Move a powered-off VM's bundle to a folder the user picks.
     func move(_ id: String) async {
-        guard fileJobsOpen, let session = session(id), !session.isLive, !session.lockedElsewhere,
-              session.bundleExists, MachineFileJobs.shared.busy[id] == nil else { return }
+        guard let session = session(id), session.capabilities.move.isAllowed else { return }
         let open = NSOpenPanel()
         open.canChooseFiles = false
         open.canChooseDirectories = true
@@ -66,13 +91,13 @@ extension MachineController {
         do {
             let pre = try await Task.detached { try MachineOperations.relocationPreflight(id: id, to: dir) }.value
             if !pre.sameVolume {
-                guard pre.fits else { panel.fail("Not enough space."); return }
+                guard pre.fits else { panel.fail("Not enough disk space."); return }
                 let size = Format.bytes(UInt64(max(pre.bytesNeeded, 0)))
                 guard Self.confirm("Copy “\(session.name)” to another disk?", "\(size) to copy.", "Move") else { return }
             }
-            guard fileJobsOpen, !session.isLive, MachineFileJobs.shared.busy[id] == nil else { return }
+            guard session.capabilities.move.isAllowed else { return }
             _ = try await MachineFileJobs.shared.run(id, .moving) {
-                try MachineOperations.relocate(id: id, to: dir).url
+                try MachineOperations.relocate(id: id, to: dir, progress: $0).url
             }
         } catch {
             panel.fail(VeloxError.describe(error))
@@ -140,7 +165,7 @@ struct MachineCommands: Commands {
         CommandGroup(after: .newItem) {
             Button("New VM…") {
                 AppPresence.openDashboard()
-                machines.panel.beginNew(folder: engine.config.machineFolderURL)
+                machines.beginNew()
             }
             Button("Add Existing VM…") {
                 // The dashboard hosts `panel.fail`'s alert, so open it before the picker; an

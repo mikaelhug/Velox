@@ -9,6 +9,7 @@ enum Theme {
     static let cardPadding: CGFloat = 14
     static let gridSpacing: CGFloat = 12
     static let pagePadding: CGFloat = 20
+    static let bannerPadding = EdgeInsets(top: 8, leading: 14, bottom: 8, trailing: 14)
 
     /// Content background that sits one step above the window — the card fill.
     static var cardFill: Color { Color(nsColor: .controlBackgroundColor) }
@@ -176,6 +177,14 @@ enum TableLayout {
 }
 
 extension View {
+    /// The tinted capsule every status badge wears (containers, machines, checkpoints).
+    func statusCapsule(tint: Color) -> some View {
+        font(.caption)
+            .padding(.horizontal, 7).padding(.vertical, 2)
+            .background(tint.opacity(0.16), in: Capsule())
+            .foregroundStyle(tint)
+    }
+
     func persistTableLayout<R: Identifiable>(_ layout: TableColumnCustomization<R>,
                                              _ name: String) -> some View {
         onChange(of: layout) { _, newValue in TableLayout.save(name, newValue) }
@@ -245,5 +254,29 @@ struct StatCard: View {
                 }
             }
         }
+    }
+}
+
+/// A one-line strip pinned to a window edge: icon, message and its trailing actions (a fix,
+/// then Dismiss), on the bar material with a divider where it meets the content.
+struct BannerView<Action: View>: View {
+    let text: String
+    let systemImage: String
+    var tint: Color? = nil
+    /// The window edge the strip is pinned to; the divider goes on the opposite side.
+    var edge: VerticalEdge = .top
+    @ViewBuilder let action: Action
+
+    var body: some View {
+        HStack(spacing: 8) {
+            Image(systemName: systemImage).foregroundStyle(tint ?? .primary)
+            Text(text).lineLimit(2)
+            Spacer(minLength: 8)
+            action
+        }
+        .font(.callout)
+        .padding(Theme.bannerPadding)
+        .background(.bar)
+        .overlay(alignment: edge == .top ? .bottom : .top) { Divider() }
     }
 }

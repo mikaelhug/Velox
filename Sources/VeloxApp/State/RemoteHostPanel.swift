@@ -9,11 +9,10 @@ import VeloxCore
 ///    inside the sidebar `List`, and presentation modifiers attached to a section are
 ///    unreliable — a sheet can simply never appear. Hoisting the state here lets
 ///    `RootView` attach them to the `List`, which is a stable host.
-/// 2. **A second alert can't be presented while the first is dismissing**, so `fail(_:)`
-///    dismisses first and surfaces the error on a later turn of the run loop.
+/// 2. **A failure surfaces only after its prompt has dismissed** (`PromptPanel.fail`).
 @MainActor
 @Observable
-final class RemoteHostPanel {
+final class RemoteHostPanel: PromptPanel {
     enum Prompt: Equatable {
         /// The add-host sheet. Unlike a workspace (one text field), a host needs several
         /// fields, so this is a sheet rather than an `.alert`.
@@ -25,12 +24,9 @@ final class RemoteHostPanel {
         case resetList
     }
 
-    private(set) var prompt: Prompt?
-    /// Backs the single-field prompts: the new name for rename, the typed confirmation
-    /// for delete.
-    var text = ""
-    /// Set only once any prompt has dismissed — see the note above.
-    var error: String?
+    /// `text` backs the single-field prompts: the new name for rename, the typed
+    /// confirmation for delete.
+    let prompts = PromptState<Prompt>()
 
     // MARK: - Add-sheet fields
     //
@@ -38,7 +34,7 @@ final class RemoteHostPanel {
     // the user retyping everything.
 
     var draftName = ""
-    var draftUser = NSUserName()
+    var draftUser = ""
     var draftHostname = ""
     var draftPort = "\(RemoteHost.defaultPort)"
     var draftSocketPath = RemoteHost.defaultSocketPath
@@ -48,14 +44,7 @@ final class RemoteHostPanel {
     /// would throw away everything the user typed, defeating the point of these drafts.
     var draftError: String?
 
-    static let errorPresentationDelay = Duration.milliseconds(150)
-
     // MARK: - Transitions
-
-    func begin(_ prompt: Prompt, suggesting text: String = "") {
-        self.prompt = prompt
-        self.text = text
-    }
 
     func beginAdd() {
         draftError = nil
@@ -65,20 +54,7 @@ final class RemoteHostPanel {
         draftPort = "\(RemoteHost.defaultPort)"
         draftSocketPath = RemoteHost.defaultSocketPath
         draftIdentityFile = ""
-        prompt = .add
-    }
-
-    func dismiss() {
-        prompt = nil
-        text = ""
-    }
-
-    func fail(_ message: String) {
-        dismiss()
-        Task { @MainActor [weak self] in
-            try? await Task.sleep(for: Self.errorPresentationDelay)
-            self?.error = message
-        }
+        begin(.add)
     }
 
     // MARK: - Decisions

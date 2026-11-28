@@ -123,12 +123,11 @@ public enum Storage {
     /// One-shot read (callers probe on appear, never on a timer). A disk not created yet is
     /// measured against its folder's volume; an unreadable volume reports the minimum.
     public static func maxDataDiskGiB(at url: URL) -> Int {
-        let allocated = (try? url.resourceValues(forKeys: [.totalFileAllocatedSizeKey]))?
-            .totalFileAllocatedSize ?? 0
+        let allocated = allocatedBytes(url)
         // Measured at the folder: a relocated workspace's folder may not exist until its
         // first boot creates it (`volumeFreeBytes` walks up to the nearest existing one).
         let free = volumeFreeBytes(at: url.deletingLastPathComponent())
-        let gib = (Int64(allocated) + free) >> 30
+        let gib = (allocated + free) >> 30
         return Workspace.clampDiskGiB(Int(clamping: gib))
     }
 
@@ -143,6 +142,15 @@ public enum Storage {
         let free = vals?.volumeAvailableCapacityForImportantUsage
             ?? vals?.volumeAvailableCapacity.map(Int64.init) ?? 0
         return max(0, free)
+    }
+
+    /// A byte count for the CLI and logs ("8 GB", binary units) — the one formatter both
+    /// `workspace ls` and `vm ls` use. Nonisolated, unlike the GUI's `Format`.
+    public static func formatBytes(_ bytes: Int64) -> String {
+        let f = ByteCountFormatter()
+        f.countStyle = .binary
+        f.allowsNonnumericFormatting = false   // "0 bytes", not "Zero KB"
+        return f.string(fromByteCount: bytes)
     }
 
     // MARK: - Filesystem probes
@@ -209,6 +217,9 @@ public enum Storage {
     /// When `cloneDataDisk` pays for host durability (see its `flush`).
     public enum CloneFlush: Sendable { case before, after }
 
+    /// Why a copy that must be a clone is refused on a volume without APFS clones.
+    public static let cloneUnsupportedReason = "Needs an APFS volume."
+
     /// Copy a disk image (a workspace's `data.img`, a VM's disk), preferring an APFS clone.
     ///
     /// `clonefile(2)` makes this instant and free: the copy shares every block with the
@@ -229,7 +240,7 @@ public enum Storage {
     /// `flush` says when host durability is paid for (S3: `clonefile` itself pushes the
     /// source's dirty pages, so the clone is *consistent* either way — the flush only adds
     /// host-power-loss durability). `.before` (default) `F_FULLFSYNC`s the source first.
-    /// `.after` skips it here: the caller must `fullFsync(dst)` itself later — a live
+    /// `.after` skips it here: the caller must `Storage.flush(dst)` itself later — a live
     /// checkpoint clones while the guest is paused and flushes after the resume, so the
     /// flush (up to ~1 s under write load) stays out of the pause.
     ///
@@ -263,13 +274,13 @@ public enum Storage {
         // volume). EXDEV: different filesystem. ENOSYS: no clonefile at all. Anything else
         // is a real failure and must not be papered over with a silent full copy.
         guard err == ENOTSUP || err == EOPNOTSUPP || err == EXDEV || err == ENOSYS else {
-            throw VeloxError.diskMove("Couldn't clone the disk: \(String(cString: strerror(err))).")
+            throw VeloxError.diskMove("Couldn't clone the disk: \(errnoText(err)).")
         }
         guard !requireClone else {
-            throw VeloxError.diskMove("This volume can't clone disks instantly.")
+            throw VeloxError.diskMove(cloneUnsupportedReason)
         }
         Log.info("storage: destination doesn't support cloning "
-                 + "(\(String(cString: strerror(err)))) — copying used blocks instead")
+                 + "(\(errnoText(err))) — copying used blocks instead")
         try sparseCopyAcrossVolumes(src: src, dst: dst, progress: progress)
     }
 
@@ -304,7 +315,7 @@ public enum Storage {
         let fullErr = errno
         if fsync(fd) == 0 { return .flushed }
         Log.warn("storage: couldn't flush \(url.lastPathComponent) "
-                 + "(F_FULLFSYNC: \(String(cString: strerror(fullErr))); fsync: \(errnoText()))")
+                 + "(F_FULLFSYNC: \(errnoText(fullErr)); fsync: \(errnoText()))")
         return .failed
     }
 
@@ -352,6 +363,31 @@ public enum Storage {
         let valid = withUnsafeBytes(of: reply.caps.valid) { $0.load(fromByteOffset: index * 4, as: UInt32.self) }
         let caps = withUnsafeBytes(of: reply.caps.capabilities) { $0.load(fromByteOffset: index * 4, as: UInt32.self) }
         return valid & flag != 0 && caps & flag != 0
+    }
+
+    /// Host bytes `url` really takes (sparse holes and unwritten blocks excluded); 0 when it
+    /// can't be read.
+    public static func allocatedBytes(_ url: URL) -> Int64 {
+        Int64((try? url.resourceValues(forKeys: [.totalFileAllocatedSizeKey]))?
+            .totalFileAllocatedSize ?? 0)
+    }
+
+    /// Exclude (or include) `url` from Time Machine. Sticky on a folder, so it follows a move.
+    public static func setExcludedFromBackup(_ url: URL, _ excluded: Bool) {
+        var u = url
+        var values = URLResourceValues()
+        values.isExcludedFromBackup = excluded
+        try? u.setResourceValues(values)
+    }
+
+    /// Whether `a` and `directory` (or its nearest existing ancestor) are on one volume, i.e.
+    /// a rename or hard link between them works.
+    public static func isSameVolume(_ a: URL, directory: URL) -> Bool {
+        func volID(_ url: URL) -> (NSCopying & NSSecureCoding & NSObjectProtocol)? {
+            (try? url.resourceValues(forKeys: [.volumeIdentifierKey]))?.volumeIdentifier
+        }
+        guard let x = volID(a), let y = volID(Paths.nearestExisting(directory)) else { return false }
+        return (x as AnyObject).isEqual(y)
     }
 
     /// Delete a workspace's disk.
@@ -403,7 +439,7 @@ public enum Storage {
         }
         try fm.createDirectory(at: dst.deletingLastPathComponent(), withIntermediateDirectories: true)
 
-        if sameVolume(src, dst) {
+        if moveIsHardLink(from: src, to: dst) {
             try fm.linkItem(at: src, to: dst)   // hard link: instant, same inode, keeps src
             progress?(1.0)
             return
@@ -417,20 +453,11 @@ public enum Storage {
         try? FileManager.default.removeItem(at: src)
     }
 
-    /// Whether `src` and `dst`'s parent folder live on the same volume (so a rename suffices).
     /// Whether a move from `src` to `dst` will be an instant same-volume hard link (needing
     /// no free space at all) rather than a copy. Exposed so a caller's free-space preflight
     /// doesn't refuse a link it doesn't need space for.
     public static func moveIsHardLink(from src: URL, to dst: URL) -> Bool {
-        sameVolume(src, dst)
-    }
-
-    private static func sameVolume(_ src: URL, _ dst: URL) -> Bool {
-        func volID(_ url: URL) -> (NSCopying & NSSecureCoding & NSObjectProtocol)? {
-            (try? url.resourceValues(forKeys: [.volumeIdentifierKey]))?.volumeIdentifier
-        }
-        guard let a = volID(src), let b = volID(dst.deletingLastPathComponent()) else { return false }
-        return (a as AnyObject).isEqual(b)
+        isSameVolume(src, directory: dst.deletingLastPathComponent())
     }
 
     /// Hole-aware copy to `dst.tmp` (only real data extents are read/written; the gaps stay
@@ -443,46 +470,50 @@ public enum Storage {
         try? fm.removeItem(at: tmp)
 
         let srcFD = open(src.path, O_RDONLY)
-        guard srcFD >= 0 else { throw VeloxError.diskMove("Couldn't open the data disk: \(errnoText()).") }
+        guard srcFD >= 0 else {
+            Log.warn("storage: couldn't open \(src.path): \(errnoText())")
+            throw VeloxError.diskMove("Couldn't open \(src.lastPathComponent).")
+        }
         defer { close(srcFD) }
         let dstFD = open(tmp.path, O_WRONLY | O_CREAT | O_TRUNC, 0o600)
-        guard dstFD >= 0 else { throw VeloxError.diskMove("Couldn't create the destination: \(errnoText()).") }
+        guard dstFD >= 0 else {
+            Log.warn("storage: couldn't create \(tmp.path): \(errnoText())")
+            throw VeloxError.diskMove("Couldn't create the destination.")
+        }
         var dstOpen = true
         func closeDst() { if dstOpen { close(dstFD); dstOpen = false } }
         defer { closeDst() }
 
         let length = lseek(srcFD, 0, SEEK_END)
-        guard length >= 0 else { throw VeloxError.diskMove("Couldn't size the data disk: \(errnoText()).") }
+        guard length >= 0 else {
+            Log.warn("storage: couldn't size \(src.path): \(errnoText())")
+            throw VeloxError.diskMove("Couldn't size \(src.lastPathComponent).")
+        }
         // Progress against the *used* (allocated) bytes — the real work for a sparse image.
-        let allocated = (try? src.resourceValues(forKeys: [.totalFileAllocatedSizeKey]))?
-            .totalFileAllocatedSize.map(Int64.init) ?? Int64(length)
+        let used = allocatedBytes(src)
+        let allocated = used > 0 ? used : Int64(length)
 
+        // Flush, atomic rename and directory fsync via publishFile; verify. The source is left
+        // intact — the caller drops it (removeMovedSource) only after persisting the new location.
+        var published = false
         do {
             try copyDataExtents(srcFD: srcFD, dstFD: dstFD, length: length,
                                 denom: Double(max(allocated, 1)), progress: progress)
             guard ftruncate(dstFD, length) == 0 else {
-                throw VeloxError.diskMove("Couldn't finalize the destination size: \(errnoText()).")
-            }
-            guard fsync(dstFD) == 0 else {
-                throw VeloxError.diskMove("Couldn't flush the destination: \(errnoText()).")
+                Log.warn("storage: couldn't size \(tmp.path): \(errnoText())")
+                throw VeloxError.diskMove("Couldn't finalize the destination size.")
             }
             closeDst()
-            fsyncDirectory(dst.deletingLastPathComponent())   // make the rename durable
-        } catch {
-            closeDst(); try? fm.removeItem(at: tmp)
-            throw error
-        }
-
-        // Atomic publish on the destination volume; verify. The source is left intact — the
-        // caller drops it (removeMovedSource) only after persisting the new location.
-        do {
-            try fm.moveItem(at: tmp, to: dst)
+            try publishFile(tmp, as: dst)
+            published = true
             let moved = Int64((try dst.resourceValues(forKeys: [.fileSizeKey])).fileSize ?? -1)
             guard moved == Int64(length) else {
-                throw VeloxError.diskMove("Moved disk failed verification (size mismatch).")
+                Log.warn("storage: copy size mismatch at \(dst.path): \(moved) of \(length) bytes")
+                throw VeloxError.diskMove("Copy failed. Try again.")
             }
         } catch {
-            try? fm.removeItem(at: tmp); try? fm.removeItem(at: dst)
+            closeDst(); try? fm.removeItem(at: tmp)
+            if published { try? fm.removeItem(at: dst) }
             throw error
         }
         progress?(1.0)
@@ -496,10 +527,9 @@ public enum Storage {
         let chunk = 8 * 1024 * 1024
         var buf = [UInt8](repeating: 0, count: chunk)
         var copied: Int64 = 0
-        var lastPct = -1
+        var throttle = PercentThrottle()
         func report() {
-            let pct = Int((min(1.0, Double(copied) / denom) * 100).rounded(.down))
-            if pct != lastPct { lastPct = pct; progress?(Double(pct) / 100) }
+            if let progress, let p = throttle.step(Double(copied) / denom) { progress(p) }
         }
         var off: off_t = 0
         while off < length {
@@ -510,7 +540,8 @@ public enum Storage {
                     try fullCopy(srcFD: srcFD, dstFD: dstFD, length: length, progress: progress)
                     return
                 }
-                throw VeloxError.diskMove("Error scanning the data disk: \(errnoText()).")
+                Log.warn("storage: SEEK_DATA failed: \(errnoText())")
+                throw VeloxError.diskMove("Error reading the disk.")
             }
             var holeStart = lseek(srcFD, dataStart, SEEK_HOLE)
             if holeStart == -1 { holeStart = length }             // data runs to EOF
@@ -522,7 +553,10 @@ public enum Storage {
                     let got = try readFully(srcFD, base, want, at: pos)
                     // 0 inside a known data extent means the file was truncated under us — fail
                     // rather than spin (the source is never touched until a verified publish).
-                    guard got > 0 else { throw VeloxError.diskMove("Unexpected end of data while copying the disk.") }
+                    guard got > 0 else {
+                        Log.warn("storage: unexpected end of data at offset \(pos) of \(length)")
+                        throw VeloxError.diskMove("Couldn't read the disk.")
+                    }
                     try writeFully(dstFD, base, got, at: pos)
                     pos += off_t(got); copied += Int64(got); report()
                 }
@@ -538,7 +572,7 @@ public enum Storage {
         var buf = [UInt8](repeating: 0, count: chunk)
         let denom = Double(max(length, 1))
         var pos: off_t = 0
-        var lastPct = -1
+        var throttle = PercentThrottle()
         try buf.withUnsafeMutableBytes { raw in
             let base = raw.baseAddress!
             while pos < length {
@@ -547,8 +581,7 @@ public enum Storage {
                 if got == 0 { break }
                 try writeFully(dstFD, base, got, at: pos)
                 pos += off_t(got)
-                let pct = Int((Double(pos) / denom * 100).rounded(.down))
-                if pct != lastPct { lastPct = pct; progress?(Double(pct) / 100) }
+                if let progress, let p = throttle.step(Double(pos) / denom) { progress(p) }
             }
         }
     }
@@ -583,5 +616,6 @@ public enum Storage {
         _ = fsync(fd)
     }
 
-    private static func errnoText() -> String { String(cString: strerror(errno)) }
+    /// `strerror` text for `code` (default: the current `errno`).
+    static func errnoText(_ code: Int32 = errno) -> String { String(cString: strerror(code)) }
 }

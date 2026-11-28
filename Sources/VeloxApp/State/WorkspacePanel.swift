@@ -11,17 +11,14 @@ import VeloxCore
 ///    `Section` inside the sidebar `List`, and presentation modifiers attached to a section
 ///    are unreliable — the alert can simply never appear. Hoisting the state here lets
 ///    `RootView` attach them to the `List` itself, which is a stable host.
-/// 2. **A second alert can't be presented while the first is dismissing.** Every failure
-///    path here is reached from inside a dialog's own button, so `fail(_:)` dismisses first
-///    and surfaces the error on a later turn of the run loop. Setting both at once loses the
-///    error silently, which is exactly the case that matters (a duplicate name, a delete the
-///    store refuses).
+/// 2. **A failure surfaces only after its prompt has dismissed** (`PromptPanel.fail`) —
+///    the case that matters here is a duplicate name or a delete the store refuses.
 ///
 /// Keeping it as a plain observable object also makes the decisions — what the prompt says,
 /// whether Delete is armed, what a confirmed action resolves to — testable without a UI.
 @MainActor
 @Observable
-final class WorkspacePanel {
+final class WorkspacePanel: PromptPanel {
     /// The prompt currently on screen. Exactly one at a time. (Presentation is driven by
     /// per-kind `isPresented` bindings in `WorkspacePrompts`, so no `Identifiable` needed.)
     enum Prompt: Equatable {
@@ -32,37 +29,9 @@ final class WorkspacePanel {
         case confirmSwitch(Workspace)
     }
 
-    private(set) var prompt: Prompt?
-    /// Backs the text field: the new name for create/rename/duplicate, and the typed
+    /// `text` backs the field: the new name for create/rename/duplicate, the typed
     /// confirmation for delete.
-    var text = ""
-    /// Set only once any prompt has dismissed — see the note above.
-    var error: String?
-
-    /// Delay before an error alert is presented, to let a dismissing prompt finish. Short
-    /// enough to feel immediate, long enough that the two don't collide.
-    static let errorPresentationDelay = Duration.milliseconds(150)
-
-    // MARK: - Transitions
-
-    func begin(_ prompt: Prompt, suggesting text: String = "") {
-        self.prompt = prompt
-        self.text = text
-    }
-
-    func dismiss() {
-        prompt = nil
-        text = ""
-    }
-
-    /// Dismiss the current prompt and report a failure once it is off screen.
-    func fail(_ message: String) {
-        dismiss()
-        Task { @MainActor [weak self] in
-            try? await Task.sleep(for: Self.errorPresentationDelay)
-            self?.error = message
-        }
-    }
+    let prompts = PromptState<Prompt>()
 
     // MARK: - Decisions
     //

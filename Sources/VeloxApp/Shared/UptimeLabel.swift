@@ -1,8 +1,7 @@
 import SwiftUI
 
 /// Native uptime text ("12 seconds" → "5 minutes") since `since`, re-rendered by a
-/// `TimelineView` on `UptimeTickSchedule`: second ticks only during the first minute,
-/// minute ticks after — and only while visible, so settled rows never churn per second.
+/// `TimelineView` only when the text changes, and only while visible.
 /// Shared by container and VM rows; callers add their own prefix/suffix.
 struct UptimeLabel: View {
     let since: Date
@@ -16,16 +15,15 @@ struct UptimeLabel: View {
     }
 }
 
-/// Tick schedule matching the label's resolution: every second while in the first
-/// minute of uptime (the only window where seconds are rendered), then once a minute.
+/// One entry per text change (`Format.nextUptimeChange`), measured from `start`: per
+/// second in the first minute, then per minute, per hour, per day.
 struct UptimeTickSchedule: TimelineSchedule {
     let start: Date
 
     func entries(from startDate: Date, mode: Mode) -> AnyIterator<Date> {
-        let cutover = start.addingTimeInterval(60)
         var next = startDate
         return AnyIterator {
-            defer { next = next.addingTimeInterval(next < cutover ? 1 : 60) }
+            defer { next = Format.nextUptimeChange(since: start, after: next) }
             return next
         }
     }

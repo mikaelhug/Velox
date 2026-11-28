@@ -174,17 +174,9 @@ func runStart(bind: BindMode, workspaceName: String?) -> Never {
 // MARK: - Workspaces
 
 /// Whether an engine (the app, or another `velox start`) currently holds the instance lock.
-///
-/// Probed by taking the lock and immediately releasing it — the same `flock` the engine
-/// itself uses, so the answer is authoritative at the instant it is asked.
-func engineIsRunning() -> Bool {
-    let fd = open(Paths.engineLock.path, O_RDONLY | O_CREAT | O_CLOEXEC, 0o644)
-    guard fd >= 0 else { return false }
-    defer { close(fd) }
-    guard flock(fd, LOCK_EX | LOCK_NB) == 0 else { return true }
-    flock(fd, LOCK_UN)
-    return false
-}
+/// A side-effect-free `F_GETLK` probe (`InstanceLock.isHeld`): it never takes the lock, so it
+/// can't make a concurrent `velox start` fail.
+func engineIsRunning() -> Bool { InstanceLock.isHeld(at: Paths.engineLock) }
 
 /// Refuse a mutating workspace command while an engine is running.
 ///
@@ -232,16 +224,13 @@ func runWorkspace(_ args: [String]) -> Never {
             // Allocated (not apparent) size: the images are sparse, and on APFS a clone
             // shares its blocks, so this is what the workspace actually occupies today.
             let width = max(4, manifest.workspaces.map(\.name.count).max() ?? 4)
-            print("  \("NAME".padding(toLength: width, withPad: " ", startingAt: 0))  "
-                  + "\("SIZE".padding(toLength: 9, withPad: " ", startingAt: 0))  MAX    LOCATION")
+            print("  \(pad("NAME", width))  \(pad("SIZE", 9))  MAX    LOCATION")
             for w in manifest.workspaces.sorted(by: { $0.created < $1.created }) {
                 let marker = w.id == manifest.activeID ? "*" : " "
-                let name = w.name.padding(toLength: width, withPad: " ", startingAt: 0)
-                let size = w.allocatedDescription.padding(toLength: 9, withPad: " ", startingAt: 0)
-                let max = "\(w.diskGiB)G".padding(toLength: 6, withPad: " ", startingAt: 0)
                 let dir = (w.dataDiskURL.deletingLastPathComponent().path as NSString)
                     .abbreviatingWithTildeInPath
-                print("\(marker) \(name)  \(size)  \(max) \(dir)")
+                print("\(marker) \(pad(w.name, width))  \(pad(w.allocatedDescription, 9))  "
+                      + "\(pad("\(w.diskGiB)G", 6)) \(dir)")
             }
 
         case "info":
@@ -360,7 +349,7 @@ func machineState(_ listing: MachineListing, running: Set<String>) -> String {
     case .mismatched: return "mismatched"
     case .ok:
         let bundle = listing.bundle
-        if running.contains(Paths.comparablePath(bundle.url)) { return "running" }
+        if running.contains(listing.comparablePath) { return "running" }
         if bundle.isRunLocked { return "busy" }
         if bundle.hasSavedState { return "suspended" }
         return "stopped"
@@ -416,10 +405,7 @@ func runMachines(_ args: [String]) -> Never {
                 let spec = listing.spec
                 let os = spec?.guest.displayName ?? "—"
                 let cpu = spec.map { "\($0.cpuCount)" } ?? "—"
-                let mem = spec.map {
-                    $0.memoryBytes % (1 << 30) == 0
-                        ? "\($0.memoryBytes >> 30) GB" : "\($0.memoryBytes >> 20) MB"
-                } ?? "—"
+                let mem = spec.map { Storage.formatBytes(Int64($0.memoryBytes)) } ?? "—"
                 let path = (listing.entry.path as NSString).abbreviatingWithTildeInPath
                 print("\(pad(listing.id, 8))  \(pad(name, width))  \(pad(os, 5))  "
                       + "\(pad(machineState(listing, running: running), 10))  "

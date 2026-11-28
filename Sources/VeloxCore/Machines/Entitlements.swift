@@ -25,8 +25,9 @@ public enum Entitlement: String, CaseIterable, Sendable {
 /// The answer cannot change while the process lives, so each key is read once and cached;
 /// `has` is cheap enough for a SwiftUI body. Thread-safe.
 public enum Entitlements {
-    /// Short reason a profile-gated feature is off (§13).
-    public static let unsignedReason = "Requires signed build."
+    /// Short reason a profile-gated feature is off (§13). The cause is signing: only a build
+    /// with a provisioning profile carries the entitlement.
+    public static let unsignedReason = "Not available in this build."
 
     /// True when the running binary carries `entitlement` with a granting value.
     public static func has(_ entitlement: Entitlement) -> Bool {

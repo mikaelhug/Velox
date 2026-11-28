@@ -41,6 +41,22 @@ public final class InstanceLock {
         _ = try openLocked(url, busy: .engineAlreadyRunning) // fd intentionally leaked: held until process exit
     }
 
+    /// True when some process (this one included) holds the lock at `url`. **Status only**, and
+    /// side-effect free: it opens an existing file read-only (never creating it) and asks
+    /// `fcntl(F_GETLK)`, which on macOS reports a `flock` held by any open file description,
+    /// without taking a lock — so a probe can never make a real acquire fail. Never gate a
+    /// mutation on it: hold the lock across the mutation instead.
+    public static func isHeld(at url: URL) -> Bool {
+        let fd = open(url.path, O_RDONLY | O_CLOEXEC)
+        guard fd >= 0 else { return false } // missing: nothing ever held it
+        defer { close(fd) }
+        var query = flock()
+        query.l_type = Int16(F_WRLCK)
+        query.l_whence = Int16(SEEK_SET)
+        guard fcntl(fd, F_GETLK, &query) == 0 else { return false }
+        return query.l_type != Int16(F_UNLCK)
+    }
+
     /// Open `url` (creating it if needed) and take an exclusive, non-blocking `flock`.
     /// `O_CLOEXEC` keeps child processes (e.g. spawned `docker` CLIs) from inheriting
     /// the lock fd. Returns the locked fd; the caller owns its lifetime.

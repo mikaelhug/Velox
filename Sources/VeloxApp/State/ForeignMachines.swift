@@ -24,21 +24,20 @@ struct ForeignMachine: Identifiable, Equatable {
     let name: String
     /// "UTM", "Tart", "Other: <creator>".
     let ownerLabel: String
-    /// Another user's VM: listed, never measured (EPERM).
-    let isOtherUser: Bool
-    let startedAt: Date
-    /// The VM's disk image, for the Location column.
-    let primaryFile: String?
     /// What Show in Finder selects: the VM's package or folder, else its disk.
     let revealURL: URL?
+
     /// The installed owner app, for "Open <app>". Nil for CLIs (Tart, Lima) or not installed.
-    let ownerAppURL: URL?
+    /// A LaunchServices lookup on each read: only the menu and the action read it, never a cell.
+    var ownerAppURL: URL? {
+        ForeignMachines.ownerAppBundleID(owner)
+            .flatMap { NSWorkspace.shared.urlForApplication(withBundleIdentifier: $0) }
+    }
 
     var ownerAppName: String? { ownerAppURL?.deletingPathExtension().lastPathComponent }
 }
 
-/// Pure row building, kept apart from AppKit lookups (only Foundation + VeloxCore types) so it
-/// can move into VeloxCore for selftests. This is THE foreign-VM naming/owner-app mechanism (§10).
+/// Pure row building. This is THE foreign-VM naming/owner-app mechanism (§10).
 enum ForeignMachines {
     static let servicePrefix = "Virtual Machine Service for "
 
@@ -104,8 +103,7 @@ enum ForeignMachines {
     }
 
     /// `tartHome` is the discovery's `VMOwnerContext.tartHome` — never re-derived here (§10).
-    static func row(_ process: VMProcess, serviceName: String?, tartHome: String?,
-                    ownerAppURL: URL?) -> ForeignMachine {
+    static func row(_ process: VMProcess, serviceName: String?, tartHome: String?) -> ForeignMachine {
         let (creator, label) = parseServiceName(serviceName, owner: process.owner)
         let file = process.writableFiles.first
         let ownerLabel = process.owner.label(creator: creator)
@@ -117,10 +115,7 @@ enum ForeignMachines {
         }
         return ForeignMachine(key: process.key, owner: process.owner, name: name,
                               ownerLabel: process.isOtherUser ? "Other user" : ownerLabel,
-                              isOtherUser: process.isOtherUser, startedAt: process.startedAt,
-                              primaryFile: file,
-                              revealURL: reveal.map { URL(fileURLWithPath: $0) },
-                              ownerAppURL: ownerAppURL)
+                              revealURL: reveal.map { URL(fileURLWithPath: $0) })
     }
 
     /// The owner apps that are GUI apps (Tart and Lima are CLIs).
@@ -156,18 +151,8 @@ struct MachineAddress: Equatable {
 // MARK: - Controller API
 
 extension MachineController {
-    /// One other app's VM. `resolvingOwnerApp: false` skips the LaunchServices lookup
-    /// (`ownerAppURL` stays nil): table cells need only the name and owner label, and an
-    /// owner-app lookup per row per render is wasted work on the visible path.
-    func foreignMachine(_ key: VMProcessKey, resolvingOwnerApp: Bool = true) -> ForeignMachine? {
-        guard let process = sampler.foreignProcesses.first(where: { $0.key == key }) else { return nil }
-        let app = resolvingOwnerApp
-            ? ForeignMachines.ownerAppBundleID(process.owner)
-                .flatMap { NSWorkspace.shared.urlForApplication(withBundleIdentifier: $0) }
-            : nil
-        return ForeignMachines.row(process, serviceName: sampler.serviceNames[key],
-                                   tartHome: sampler.tartHome, ownerAppURL: app)
-    }
+    /// One other app's VM: a lookup in the sampler's rows, rebuilt only on change.
+    func foreignMachine(_ key: VMProcessKey) -> ForeignMachine? { sampler.foreignMachine(key) }
 
     func revealForeign(_ machine: ForeignMachine) {
         guard let url = machine.revealURL else { return }
@@ -179,16 +164,9 @@ extension MachineController {
         NSWorkspace.shared.openApplication(at: url, configuration: .init())
     }
 
-    /// The address of a running Velox VM. Never creates a session: a VM without one is off.
-    func address(_ id: String) -> MachineAddress? {
-        guard let session = sessions.first(where: { $0.id == id }), session.isLive else { return nil }
-        if let reserved = session.reservedIP { return MachineAddress(ip: reserved, isLive: true) }
-        switch session.lease {
-        case .live(let ip): return MachineAddress(ip: ip, isLive: true)
-        case .lastKnown(let ip): return MachineAddress(ip: ip, isLive: false)
-        case .none: return nil
-        }
-    }
+    /// The address of a running Velox VM (`MachineSession.address`). Never creates a session:
+    /// a VM without one is off.
+    func address(_ id: String) -> MachineAddress? { existingSession(id)?.address }
 
     func sshCommand(_ id: String) -> String? { address(id)?.sshCommand }
 

@@ -53,6 +53,8 @@ public final class VMManager: NSObject, VZVirtualMachineDelegate, VZUSBControlle
     private var machineGeneration: UInt64 = 0
     /// The `machineGeneration` the in-flight `installer` was made for. On `queue`.
     private var installerGeneration: UInt64 = 0
+    /// Whole-percent gate for the in-flight install's progress. On `queue`.
+    private var installThrottle = PercentThrottle()
 
     public init(label: String) {
         self.label = label
@@ -94,16 +96,11 @@ public final class VMManager: NSObject, VZVirtualMachineDelegate, VZUSBControlle
         }
     }
 
-    public func start(configuration: VZVirtualMachineConfiguration,
-                      completion: @escaping @Sendable (Result<Void, Error>) -> Void) {
-        start(configuration: configuration, options: nil, completion: completion)
-    }
-
     /// Boot a fresh machine. `options` carries what only a start can say — macOS Recovery
     /// (`VZMacOSVirtualMachineStartOptions.startUpFromMacOSRecovery`) or one-time guest
     /// provisioning; `nil` is an ordinary boot (the engine's path).
     public func start(configuration: VZVirtualMachineConfiguration,
-                      options: VZVirtualMachineStartOptions?,
+                      options: VZVirtualMachineStartOptions? = nil,
                       completion: @escaping @Sendable (Result<Void, Error>) -> Void) {
         // The configuration and options are only ever touched on the VM queue (where the
         // machine is created and runs) and the caller hands them off without reusing them —
@@ -118,25 +115,11 @@ public final class VMManager: NSObject, VZVirtualMachineDelegate, VZUSBControlle
             let finish: @Sendable (Error?) -> Void = { [weak self] error in
                 guard let self else { completion(error.map { .failure($0) } ?? .success(())); return }
                 if let error {
-                    // A late failure for a machine a Force Stop already cleared must not
-                    // orphan a newer machine (`isCurrent`).
-                    guard self.isCurrentMachine(generation) else {
-                        completion(.failure(error)); return
-                    }
-                    // Boot failed: VZ does not deliver the delegate stop callbacks for a
-                    // machine that never ran, so clear the handle here — otherwise the next
-                    // start() is refused by the `vm == nil` guard and the engine is dead
-                    // until relaunch. Any queued stop is trivially satisfied (nothing runs).
-                    self.vm = nil
-                    completion(.failure(error))
-                    self.drainPendingStops()
+                    self.failAdoption(generation, error, completion)
                 } else {
+                    // A stop that raced the boot window is retried by the state observer
+                    // once `.starting` settles, so no running-but-unwired VM is left behind.
                     completion(.success(()))
-                    // A stop that raced the boot window couldn't run while the VM was
-                    // still `.starting`; now that it's up (and stoppable) honor it, so we
-                    // never leave a running-but-unwired VM behind (the stop's caller bumped
-                    // the start generation, so `performStart` bails without plumbing it).
-                    if !self.pendingStops.isEmpty { self.attemptStop() }
                 }
             }
             if let options {
@@ -149,6 +132,19 @@ public final class VMManager: NSObject, VZVirtualMachineDelegate, VZUSBControlle
         }
     }
 
+    /// A boot or restore of the machine adopted as `generation` failed. VZ delivers no delegate
+    /// stop for a machine that never ran, so clear the handle here (else the next start is
+    /// refused until relaunch) and drain parked stops — nothing runs. Only while it is still
+    /// the current machine: a late failure for one a Force Stop already cleared must not orphan
+    /// a newer one (`isCurrentMachine`). On `queue`.
+    private func failAdoption(_ generation: UInt64, _ error: Error,
+                              _ completion: @Sendable (Result<Void, Error>) -> Void) {
+        guard isCurrentMachine(generation) else { completion(.failure(error)); return }
+        clearMachine()
+        completion(.failure(error))
+        drainPendingStops()
+    }
+
     /// Create and adopt the machine for `configuration`, refusing if one already exists.
     /// Calls `completion` with the failure itself when it refuses. On `queue`.
     private func makeMachine<T>(_ configuration: VZVirtualMachineConfiguration,
@@ -159,7 +155,7 @@ public final class VMManager: NSObject, VZVirtualMachineDelegate, VZUSBControlle
         guard vm == nil else {
             Log.error("VMManager(\(label)).start called while a VM is already running — refusing")
             completion(.failure(label == Self.engineLabel ? VeloxError.engineAlreadyRunning
-                                                          : VeloxError.machine("Already running")))
+                                                          : VeloxError.machine("Already running.")))
             return nil
         }
         let machine = VZVirtualMachine(configuration: configuration, queue: queue)
@@ -170,9 +166,14 @@ public final class VMManager: NSObject, VZVirtualMachineDelegate, VZUSBControlle
         machineGeneration &+= 1
         stopInFlight = false // a fresh machine; any old stop belonged to the one before
         stopFailures = 0
+        let generation = machineGeneration
         stateObservation = machine.observe(\.state, options: [.initial, .new]) { [weak self] machine, _ in
-            // KVO fires on the VM queue (S1/S7), where `stateHandler` lives.
-            guard let self else { return }
+            // KVO fires on the VM queue (S1/S7), where `stateHandler` lives. Keyed on the
+            // generation alone, not `isCurrentMachine`: the terminal .stopped/.error may land
+            // after a stop completion or delegate already cleared `vm`, and the session needs
+            // it (`MachineLink.noteState`, `vmEnded`). A newer machine replaces this
+            // observation, so a stale one never reaches its handler.
+            guard let self, self.machineGeneration == generation else { return }
             let state = machine.state
             self.stateHandler?(state)
             // A stop parked while the machine was transitional (.starting, .pausing,
@@ -193,10 +194,7 @@ public final class VMManager: NSObject, VZVirtualMachineDelegate, VZUSBControlle
         queue.async {
             guard let vm = self.vm else { completion(.failure(VeloxError.vmNotRunning)); return }
             guard vm.canPause else { completion(.failure(Self.refused("pause", vm))); return }
-            vm.pause { result in
-                completion(result)
-                if !self.pendingStops.isEmpty { self.attemptStop() } // a stop that raced the pause
-            }
+            vm.pause(completionHandler: completion)
         }
     }
 
@@ -204,17 +202,16 @@ public final class VMManager: NSObject, VZVirtualMachineDelegate, VZUSBControlle
         queue.async {
             guard let vm = self.vm else { completion(.failure(VeloxError.vmNotRunning)); return }
             guard vm.canResume else { completion(.failure(Self.refused("resume", vm))); return }
-            vm.resume { result in
-                completion(result)
-                if !self.pendingStops.isEmpty { self.attemptStop() } // a stop that raced the resume
-            }
+            vm.resume(completionHandler: completion)
         }
     }
 
     /// Write the guest's full state to `url`. A running guest is paused first; the machine is
     /// left **paused** either way, so the caller decides next: stop it (Suspend) or resume it
-    /// (live checkpoint). The file is as big as the RAM the guest touched (S2).
-    public func save(to url: URL, completion: @escaping @Sendable (Result<Void, Error>) -> Void) {
+    /// (live checkpoint). The file is as big as the RAM the guest touched. `action` names the
+    /// caller's operation in the refusal ("Can't suspend while stopped.").
+    public func save(to url: URL, refusing action: String,
+                     completion: @escaping @Sendable (Result<Void, Error>) -> Void) {
         queue.async {
             guard let vm = self.vm else { completion(.failure(VeloxError.vmNotRunning)); return }
             // Runs on the VM queue only (here, or from pause's completion, which VZ delivers
@@ -222,19 +219,15 @@ public final class VMManager: NSObject, VZVirtualMachineDelegate, VZUSBControlle
             func write() {
                 vm.saveMachineStateTo(url: url) { error in
                     completion(error.map { .failure($0) } ?? .success(()))
-                    if !self.pendingStops.isEmpty { self.attemptStop() } // Force Stop mid-save
                 }
             }
             switch vm.state {
             case .paused: write()
             case .running:
                 vm.pause { result in
-                    if case .failure(let error) = result {
-                        completion(.failure(error))
-                        if !self.pendingStops.isEmpty { self.attemptStop() }
-                    } else { write() }
+                    if case .failure(let error) = result { completion(.failure(error)) } else { write() }
                 }
-            default: completion(.failure(Self.refused("save", vm)))
+            default: completion(.failure(Self.refused(action, vm)))
             }
         }
     }
@@ -250,19 +243,11 @@ public final class VMManager: NSObject, VZVirtualMachineDelegate, VZUSBControlle
             guard let machine = self.makeMachine(configuration, completion: completion) else { return }
             let generation = self.machineGeneration
             machine.restoreMachineStateFrom(url: url) { [weak self] error in
+                guard let self else { completion(error.map { .failure($0) } ?? .success(())); return }
                 if let error {
-                    // A restore can run ~35 s, so a Force Stop during Resuming is likely: its
-                    // completion clears A and drains, and a later start may run B. A's late
-                    // failure must not orphan B (`isCurrent`).
-                    guard let self, self.isCurrentMachine(generation) else {
-                        completion(.failure(error)); return
-                    }
-                    self.vm = nil
-                    completion(.failure(error))
-                    self.drainPendingStops()
+                    self.failAdoption(generation, error, completion)
                 } else {
                     completion(.success(()))
-                    if let self, !self.pendingStops.isEmpty { self.attemptStop() }
                 }
             }
         }
@@ -285,7 +270,10 @@ public final class VMManager: NSObject, VZVirtualMachineDelegate, VZUSBControlle
     /// racing the boot window is honored as soon as the machine becomes stoppable.
     /// `completion` runs on the VM queue once the machine is gone.
     public func forceStop(completion: @escaping @Sendable () -> Void) {
-        hardStop(completion)
+        queue.async {
+            self.pendingStops.append(completion)
+            self.attemptStop()
+        }
     }
 
     /// `forceStop` for a caller already **on the VM queue** (a VZ completion this manager
@@ -316,9 +304,16 @@ public final class VMManager: NSObject, VZVirtualMachineDelegate, VZUSBControlle
             let installer = VZMacOSInstaller(virtualMachine: machine, restoringFromImageAt: ipsw)
             self.installer = installer
             self.installerGeneration = generation
+            self.installThrottle = PercentThrottle()
+            // KVO fires per installer step: coalesced on the VM queue to whole percents.
             self.installObservation = installer.progress.observe(\.fractionCompleted,
-                                                                 options: [.initial, .new]) { p, _ in
-                progress(p.fractionCompleted)
+                                                                 options: [.initial, .new]) { [weak self] p, _ in
+                let fraction = p.fractionCompleted
+                self?.queue.async { [weak self] in
+                    guard let self, self.installerGeneration == generation,
+                          let step = self.installThrottle.step(fraction) else { return }
+                    progress(step)
+                }
             }
             installer.install { [weak self] result in
                 guard let self else { completion(result); return }
@@ -338,13 +333,13 @@ public final class VMManager: NSObject, VZVirtualMachineDelegate, VZUSBControlle
                 // it is stopped here and its waiters stay parked until it is down — never
                 // drained as stopped while the disk is open (the `stopOutcome` rule, §11).
                 guard Self.installLeftMachineDown(vm.state) else {
-                    Log.warn("macOS install ended with the VM still \(vm.state.rawValue) (\(self.label)) "
+                    Log.warn("macOS install ended with the VM still \(Self.stateName(vm.state)) (\(self.label)) "
                              + "— stopping it")
                     completion(result)
                     self.attemptStop()
                     return
                 }
-                self.vm = nil
+                self.clearMachine()
                 completion(result)
                 self.drainPendingStops()
             }
@@ -395,7 +390,7 @@ public final class VMManager: NSObject, VZVirtualMachineDelegate, VZUSBControlle
         queue.async {
             guard let vm = self.vm else { completion(.failure(VeloxError.vmNotRunning)); return }
             guard let controller = vm.usbControllers.first else {
-                completion(.failure(VeloxError.machine("No USB controller"))); return
+                completion(.failure(VeloxError.machine(USBPassthrough.noControllerReason))); return
             }
             let device: any VZUSBDevice
             do { device = try make() } catch { completion(.failure(error)); return }
@@ -439,7 +434,8 @@ public final class VMManager: NSObject, VZVirtualMachineDelegate, VZUSBControlle
     }
 
     private static func refused(_ action: String, _ vm: VZVirtualMachine) -> VeloxError {
-        .machine("Can't \(action) while \(stateName(vm.state))")
+        if vm.state == .error { return .machine("VM failed. Force Stop it.") }
+        return .machine("Can't \(action) while \(stateName(vm.state)).")
     }
 
     /// Short lowercase name for a state, for messages and logs.
@@ -448,7 +444,7 @@ public final class VMManager: NSObject, VZVirtualMachineDelegate, VZUSBControlle
         case .stopped: "stopped"
         case .running: "running"
         case .paused: "paused"
-        case .error: "in error"
+        case .error: "failed"
         case .starting: "starting"
         case .pausing: "pausing"
         case .resuming: "resuming"
@@ -546,27 +542,20 @@ public final class VMManager: NSObject, VZVirtualMachineDelegate, VZUSBControlle
                         Log.warn("guest flush did not ack in time; stopping anyway")
                     }
                     close(fd)
-                    self.hardStop(completion)
+                    self.forceStop(completion: completion)
                 }
             case .failure(let error):
                 Log.warn("flush failed (\(error.localizedDescription)); stopping anyway")
-                self.hardStop(completion)
+                self.forceStop(completion: completion)
             }
-        }
-    }
-
-    private func hardStop(_ completion: @escaping @Sendable () -> Void) {
-        queue.async {
-            self.pendingStops.append(completion)
-            self.attemptStop()
         }
     }
 
     /// Stop the VM if it exists and is stoppable, firing every queued stop completion
     /// once it's confirmed stopped (or already gone). If the VM exists but isn't
     /// stoppable yet (transitional: booting, pausing, resuming, saving, restoring), leave
-    /// the requests queued — the operation's completion and the state observer both
-    /// re-invoke this once the state settles, so a stop is deferred, never dropped. On `queue`.
+    /// the requests queued — the state observer re-invokes this once the state settles, so a
+    /// stop is deferred, never dropped. On `queue`.
     private func attemptStop() {
         guard let vm = self.vm else { self.drainPendingStops(); return } // nothing to stop
         guard !stopInFlight else { return } // its completion drains every queued request
@@ -580,11 +569,11 @@ public final class VMManager: NSObject, VZVirtualMachineDelegate, VZUSBControlle
             // completion for A must touch none of that: B is still running. (`stopInFlight`
             // may stay set while `vm == nil`; harmless — `attemptStop` drains before checking
             // it, and the next machine resets it.)
-            guard Self.isCurrent(vm, of: self.vm) else { return }
+            guard self.isCurrentMachine(generation) else { return }
             self.stopInFlight = false
             switch Self.stopOutcome(error: error, state: vm.state, failures: self.stopFailures) {
             case .stopped:
-                self.vm = nil // host-initiated stop: clear the ref here
+                self.clearMachine() // host-initiated stop: clear the ref here
                 self.drainPendingStops()
             case .retry(let delay):
                 // The machine is still up: its waiters were promised a stopped VM, so they
@@ -632,23 +621,8 @@ public final class VMManager: NSObject, VZVirtualMachineDelegate, VZUSBControlle
 
     /// Whether a finished macOS install left its machine down, so it may be cleared and its
     /// parked stops drained. Any other state is a live machine (disk open): stop it first.
-    /// Pure, the `stopOutcome` rule for the installer's completion.
-    public static func installLeftMachineDown(_ state: VZVirtualMachine.State) -> Bool {
+    private static func installLeftMachineDown(_ state: VZVirtualMachine.State) -> Bool {
         state == .stopped || state == .error
-    }
-
-    /// A run shorter than this that printed nothing reads as a firmware refusal.
-    public static let secureBootBlockWindow: TimeInterval = 5
-
-    /// Whether a Linux run that just ended looks like Secure Boot refused its loader: Secure
-    /// Boot on, over within `secureBootBlockWindow` of starting, and not one byte written to
-    /// the console past where this run began (an unsigned loader is rejected before it can
-    /// print). Unknown start time or console size: no claim. Pure, pinned by the selftest.
-    public static func secureBootLikelyBlocked(linux: Bool, secureBoot: Bool,
-                                               ranFor: TimeInterval?, consoleOffset: Int64?,
-                                               consoleSize: Int64?) -> Bool {
-        guard linux, secureBoot, let ranFor, let consoleOffset, let consoleSize else { return false }
-        return ranFor >= 0 && ranFor < secureBootBlockWindow && consoleSize <= consoleOffset
     }
 
     /// States in which a parked stop is worth retrying: every settled state. Transitional
@@ -662,11 +636,11 @@ public final class VMManager: NSObject, VZVirtualMachineDelegate, VZUSBControlle
         }
     }
 
-    /// Whether a callback for `machine` may act on the manager's state: only the current
-    /// machine's may. Every path that clears `vm` (boot/restore failure, a stop completion,
-    /// the install, both delegate stops) asks this first, so a late callback for machine A
-    /// can never orphan a newer machine B — B would stay running with its disk open while
-    /// later stops drain as "already stopped" and the session releases its lock (§11).
+    /// Whether a delegate callback (which receives a `VZVirtualMachine`) may act on the
+    /// manager's state: only the current machine's may, so a late stop for machine A can never
+    /// orphan a newer machine B — B would stay running with its disk open while later stops
+    /// drain as "already stopped" and the session releases its lock (§11). Completions
+    /// capture a generation and ask `isCurrentMachine` instead.
     public static func isCurrent(_ machine: AnyObject, of current: AnyObject?) -> Bool {
         machine === current
     }
@@ -675,6 +649,17 @@ public final class VMManager: NSObject, VZVirtualMachineDelegate, VZUSBControlle
     /// stop, not replaced by a later start). The Sendable form of `isCurrent`. On `queue`.
     private func isCurrentMachine(_ generation: UInt64) -> Bool {
         vm != nil && generation == machineGeneration
+    }
+
+    /// Drop the current machine (and its installer, if it has one). Every path that clears
+    /// `vm` goes through here. The state observation is kept until the next machine replaces
+    /// it, so a terminal state VZ posts after this still reaches `stateHandler`. On `queue`.
+    private func clearMachine() {
+        vm = nil
+        if installer != nil, installerGeneration == machineGeneration {
+            installObservation = nil
+            installer = nil
+        }
     }
 
     /// Fire and clear every queued stop completion (the VM is confirmed stopped/gone).
@@ -695,14 +680,7 @@ public final class VMManager: NSObject, VZVirtualMachineDelegate, VZUSBControlle
     // MARK: - VZVirtualMachineDelegate
 
     public func guestDidStop(_ virtualMachine: VZVirtualMachine) {
-        // A machine already replaced: its stop is not the current machine's (`isCurrent`).
-        guard Self.isCurrent(virtualMachine, of: vm) else {
-            Log.info("stale guest stop ignored (\(label))"); return
-        }
-        Log.info("guest stopped (\(label))")
-        stopHandler?(nil)
-        vm = nil // guest-initiated stop: allow a later start() to boot a fresh VM
-        drainPendingStops() // a queued host stop is satisfied — the VM is down
+        machineDidStop(virtualMachine, error: nil)
     }
 
     public func virtualMachine(_ virtualMachine: VZVirtualMachine, networkDevice: VZNetworkDevice,
@@ -716,12 +694,20 @@ public final class VMManager: NSObject, VZVirtualMachineDelegate, VZUSBControlle
     }
 
     public func virtualMachine(_ virtualMachine: VZVirtualMachine, didStopWithError error: Error) {
-        guard Self.isCurrent(virtualMachine, of: vm) else {
-            Log.info("stale guest stop ignored (\(label)): \(error.localizedDescription)"); return
+        machineDidStop(virtualMachine, error: error)
+    }
+
+    /// The guest stopped, cleanly (`error == nil`) or not. Clears the handle so a later start
+    /// boots a fresh VM, and satisfies any queued host stop — the VM is down. A machine
+    /// already replaced is ignored: its stop is not the current machine's (`isCurrent`).
+    private func machineDidStop(_ machine: VZVirtualMachine, error: Error?) {
+        let reason = error.map { ": \($0.localizedDescription)" } ?? ""
+        guard Self.isCurrent(machine, of: vm) else {
+            Log.info("stale guest stop ignored (\(label))\(reason)"); return
         }
-        Log.error("guest stopped (\(label)): \(error.localizedDescription)")
+        if error == nil { Log.info("guest stopped (\(label))") } else { Log.error("guest stopped (\(label))\(reason)") }
         stopHandler?(error)
-        vm = nil
+        clearMachine()
         drainPendingStops()
     }
 }

@@ -83,6 +83,11 @@ public struct MachineListing: Sendable, Equatable, Identifiable {
         if case .ok(let spec) = status { return spec }
         return nil
     }
+
+    /// The VM's name, else the bundle's file name (a row whose config can't be read).
+    public var displayName: String {
+        spec?.name ?? bundle.url.deletingPathExtension().lastPathComponent
+    }
 }
 
 /// Bookkeeping for re-reading the VM list: a reload requested while a read is in flight is
@@ -130,7 +135,7 @@ public enum MachineStore {
         JSONManifest.File(url: Paths.machineManifest, lockURL: Paths.machineLock,
                           what: "virtual machine list",
                           unreadable: VeloxError.machineManifestUnreadable,
-                          readsCorrectly: .machine("The VM list reads correctly now."),
+                          readsCorrectly: .machine("List is fine now. Reload."),
                           empty: { MachineManifest() })
     }
 
@@ -172,7 +177,7 @@ public enum MachineStore {
 
     /// List invariants only — unique ids, no two entries on one bundle (path or inode), no
     /// bundle inside another. Never per-bundle existence: a "Not found" row must stay
-    /// removable and reorderable.
+    /// removable.
     public static func validate(_ manifest: MachineManifest) throws {
         var seen = Set<String>()
         for entry in manifest.machines {
@@ -197,15 +202,11 @@ public enum MachineStore {
     /// A failed registration removes the bundle this call just created.
     @discardableResult
     public static func create(_ spec: MachineSpec, in directory: URL? = nil) throws -> MachineBundle {
-        if try load().entry(id: spec.id) != nil {
-            throw VeloxError.machine("A VM with this id exists.")
-        }
+        if try load().entry(id: spec.id) != nil { throw VeloxError.machine(idTaken) }
         let bundle = try MachineBundle.create(in: directory ?? Paths.machines, spec: spec)
         do {
             try mutate { manifest in
-                guard manifest.entry(id: spec.id) == nil else {
-                    throw VeloxError.machine("A VM with this id exists.")
-                }
+                guard manifest.entry(id: spec.id) == nil else { throw VeloxError.machine(idTaken) }
                 manifest.machines.append(MachineEntry(id: spec.id, path: bundle.url.path))
             }
         } catch {
@@ -215,20 +216,29 @@ public enum MachineStore {
         return bundle
     }
 
-    /// List an existing bundle (Open… / drag-in / re-add after quarantine). Returns its spec.
-    @discardableResult
-    public static func register(bundleAt url: URL) throws -> MachineSpec {
-        let bundle = MachineBundle(url: url)
-        guard bundle.url.pathExtension == MachineBundle.pathExtension else {
-            throw VeloxError.machine("Not a .veloxvm bundle.")
-        }
+    /// The refusal for a bundle that is already a row.
+    public static let alreadyListed = "Already in the list."
+    /// The refusal for a different bundle carrying a listed VM's id.
+    static let idTaken = "A VM with this id exists."
+
+    /// `bundle`'s spec, refusing one that describes another VM (a folder replaced by hand).
+    static func loadSpec(of bundle: MachineBundle, expecting id: String) throws -> MachineSpec {
         let spec = try bundle.loadSpec()
-        guard MachineSpec.isValidID(spec.id) else { throw VeloxError.machine("Invalid VM id.") }
+        guard spec.id == id else { throw VeloxError.machine("That bundle is a different VM.") }
+        return spec
+    }
+
+    /// List an existing bundle (Open… / drag-in / re-add after quarantine). Returns its spec.
+    /// `spec` is the bundle's already-validated spec, to skip a second decode.
+    @discardableResult
+    public static func register(bundleAt url: URL, spec loaded: MachineSpec? = nil) throws -> MachineSpec {
+        let bundle = MachineBundle(url: url)
+        let spec = try loaded ?? bundle.validatedSpec()
         try mutate { manifest in
             if let existing = manifest.entry(id: spec.id) {
                 let same = Paths.comparablePath(existing.bundle.url)
                     == Paths.comparablePath(bundle.url)
-                throw VeloxError.machine(same ? "Already in the list." : "A VM with this id exists.")
+                throw VeloxError.machine(same ? alreadyListed : idTaken)
             }
             manifest.machines.append(MachineEntry(id: spec.id, path: bundle.url.path))
         }
@@ -244,15 +254,10 @@ public enum MachineStore {
         }
     }
 
-    /// Move the bundle to the Trash, then drop the row and free its vmnet IP reservation.
-    /// Refuses while the run lock is held. A
-    /// missing bundle is not an error here: the row goes either way. Returns where the bundle
-    /// went in the Trash, when it was there to move.
-    ///
-    /// Refuses unless the bundle at the row's path describes *this* VM (`spec.id == id`, the
-    /// check `updatePath`/`MachineOperations.resolve` make): a folder replaced by hand can hold
-    /// another, stopped VM, and trashing it would take the wrong disks and checkpoints. An
-    /// unreadable config is refused for the same reason. Both stay removable from the list.
+    /// Trash the bundle (`MachineBundle.trash`, under its run lock), drop the row and free its
+    /// vmnet reservation. A missing bundle just drops the row. Refuses a bundle that now
+    /// describes another VM, or is unreadable (`loadSpec(of:expecting:)`); those rows stay
+    /// removable.
     @discardableResult
     public static func delete(id: String) throws -> URL? {
         guard let entry = try load().entry(id: id) else { throw VeloxError.machine("VM not found.") }
@@ -260,8 +265,7 @@ public enum MachineStore {
         var trashed: URL?
         var network: MachineSpec.NetworkSpec?
         if FileManager.default.fileExists(atPath: bundle.url.path) {
-            let spec = try bundle.loadSpec()
-            guard spec.id == id else { throw VeloxError.machine("That bundle is a different VM.") }
+            let spec = try loadSpec(of: bundle, expecting: id)
             trashed = try bundle.trash(name: spec.name)
             network = spec.network
         }
@@ -278,31 +282,12 @@ public enum MachineStore {
     /// bundle at `url` must describe the same VM.
     public static func updatePath(id: String, to url: URL) throws {
         let bundle = MachineBundle(url: url)
-        let spec = try bundle.loadSpec()
-        guard spec.id == id else { throw VeloxError.machine("That bundle is a different VM.") }
+        _ = try loadSpec(of: bundle, expecting: id)
         try mutate { manifest in
             guard let i = manifest.machines.firstIndex(where: { $0.id == id }) else {
                 throw VeloxError.machine("VM not found.")
             }
             manifest.machines[i].path = bundle.url.path
         }
-    }
-
-    /// Reorder: move `id` to `index` (clamped).
-    public static func move(id: String, to index: Int) throws {
-        try mutate { manifest in
-            guard let from = manifest.machines.firstIndex(where: { $0.id == id }) else {
-                throw VeloxError.machine("VM not found.")
-            }
-            let entry = manifest.machines.remove(at: from)
-            manifest.machines.insert(entry, at: min(max(index, 0), manifest.machines.count))
-        }
-    }
-
-    // MARK: - Persistence
-
-    /// Public so `velox-selftest` can plant edge-case manifests directly.
-    public static func writeDurably(_ manifest: MachineManifest) throws {
-        try JSONManifest.writeDurably(manifest, to: Paths.machineManifest)
     }
 }

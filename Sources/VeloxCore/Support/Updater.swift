@@ -121,7 +121,7 @@ public enum Updater {
     /// Pure decision behind `cliApplyRefusal()`.
     public static func cliApplyRefusal(appRunning: Bool, veloxVMRunning: Bool) -> String? {
         if appRunning { return "Velox is running. Update from the app." }
-        if veloxVMRunning { return "Velox VMs are running. Stop them first." }
+        if veloxVMRunning { return "Velox VMs are running. Shut them down first." }
         return nil
     }
 
@@ -264,11 +264,8 @@ public enum Updater {
             try? fm.removeItem(at: staging); reveal(dest); return nil
         }
         // OS gate: never swap in an app this Mac can't launch — the updater lives in the app,
-        // so that would strand the user on a dead install. This check must ship in a release
-        // BEFORE Velox raises its own minimum to macOS 27: only clients that already carry it
-        // can refuse the first 27-only build. Nothing is revealed (a manual install would be
-        // just as dead); the refusal is recorded so later checks say why, not offer it again.
-        // An absent key means "no minimum" (as for Launch Services): only a present value gates.
+        // so that would strand the user. The refusal is recorded so later checks explain it
+        // instead of re-offering it. An absent key means "no minimum" (as for Launch Services).
         if let minimumOS = info?["LSMinimumSystemVersion"] as? String,
            !meetsMinimumSystem(minimumOS, running: ProcessInfo.processInfo.operatingSystemVersion) {
             Log.error("update: \(systemRefusal(version: stagedVersion, minimum: minimumOS)) Not installing.")
@@ -425,18 +422,25 @@ public enum Updater {
     /// Dotted major.minor.patch, missing parts = 0. Fails CLOSED: an empty or unparseable
     /// value is "not installable". `package` so the selftest can exercise it.
     package static func meetsMinimumSystem(_ minimum: String, running: OperatingSystemVersion) -> Bool {
+        guard let want = parsedSystem(minimum) else { return false }
+        let have = [running.majorVersion, running.minorVersion, running.patchVersion]
+        return !have.lexicographicallyPrecedes(want)
+    }
+
+    /// `minimum` as [major, minor, patch], or nil when empty or unparseable.
+    private static func parsedSystem(_ minimum: String) -> [Int]? {
         let parts = minimum.trimmingCharacters(in: .whitespacesAndNewlines)
             .split(separator: ".", omittingEmptySubsequences: false)
         let want = parts.compactMap { p in p.allSatisfy { ("0"..."9").contains($0) } ? Int(p) : nil }
-        guard (1...3).contains(parts.count), want.count == parts.count else { return false }
-        let have = [running.majorVersion, running.minorVersion, running.patchVersion]
-        return !have.lexicographicallyPrecedes(want + Array(repeating: 0, count: 3 - want.count))
+        guard (1...3).contains(parts.count), want.count == parts.count else { return nil }
+        return want + Array(repeating: 0, count: 3 - want.count)
     }
 
     private static func systemRefusal(version: String, minimum: String) -> String {
+        guard parsedSystem(minimum) != nil else { return "Velox \(version) can't run on this Mac." }
         let os = ProcessInfo.processInfo.operatingSystemVersion
         let running = "\(os.majorVersion).\(os.minorVersion)" + (os.patchVersion > 0 ? ".\(os.patchVersion)" : "")
-        return "Velox \(version) needs macOS \(minimum.isEmpty ? "?" : minimum) (this Mac: \(running))."
+        return "Velox \(version) needs macOS \(minimum.trimmingCharacters(in: .whitespacesAndNewlines)) (this Mac: \(running))."
     }
 
     /// `updates/<tag>/requires-macos`: the minimum `stage` found in a refused bundle.

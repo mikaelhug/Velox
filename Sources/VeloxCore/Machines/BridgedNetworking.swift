@@ -21,7 +21,7 @@ public struct BridgeInterface: Sendable, Equatable, Hashable, Identifiable {
 /// Bridged networking (`VZBridgedNetworkDeviceAttachment`) for user VMs — **signed builds
 /// only**: it needs `com.apple.vm.networking`, which only a provisioning profile grants. On an
 /// ad-hoc build every entry point reports `Entitlements.unsignedReason` and never touches the
-/// bridged API, so the mode is visible but inert ("Requires signed build").
+/// bridged API, so the mode is visible but inert.
 ///
 /// NAT and vmnet NICs are built elsewhere; this is only the bridged case, so the VM
 /// configuration builder calls `attachment(interface:)` for `.bridged` and nothing else.
@@ -49,17 +49,6 @@ public enum BridgedNetworking {
             guard !entry.id.isEmpty, seen.insert(entry.id).inserted else { return nil }
             return BridgeInterface(id: entry.id, name: entry.name)
         }.sorted { $0.id.localizedStandardCompare($1.id) == .orderedAscending }
-    }
-
-    /// Why a spec's bridged NIC can't start right now, or nil when it can. Short (§13).
-    /// `available` defaults to the live list; tests pass their own.
-    public static func startBlocker(interface id: String?,
-                                    entitled: Bool = Entitlements.has(.vmNetworking),
-                                    available: [BridgeInterface]? = nil) -> String? {
-        guard entitled else { return Entitlements.unsignedReason }
-        guard let id, !id.isEmpty else { return "No interface selected." }
-        let list = available ?? interfaces()
-        return list.contains { $0.id == id } ? nil : "\(id) not available."
     }
 
     /// The NIC attachment for a `.bridged` spec. Throws the short blocker when unentitled or

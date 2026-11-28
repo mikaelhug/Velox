@@ -210,8 +210,7 @@ private struct WorkspaceRow: View {
             return "This workspace's disk is missing — is the drive it lives on connected?\n"
                  + workspace.dataDiskURL.path
         }
-        let folder = (workspace.dataDiskURL.deletingLastPathComponent().path as NSString)
-            .abbreviatingWithTildeInPath
+        let folder = Format.tildePath(workspace.dataDiskURL.deletingLastPathComponent())
         let size = workspace.diskExists
             ? "\(workspace.allocatedDescription) used of \(workspace.diskGiB) GB"
             : "not created yet · \(workspace.diskGiB) GB max"

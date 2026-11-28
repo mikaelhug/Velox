@@ -128,15 +128,29 @@ private func exists(_ url: URL) -> Bool { FileManager.default.fileExists(atPath:
 
     // Default naming.
     let second = try MachineSnapshots.create(in: bundle)
-    equal(second.name, "Checkpoint 2", "empty name → Checkpoint N")
+    equal(second.name, "Checkpoint 1", "empty name → the first free Checkpoint N")
     let renamed = try MachineSnapshots.rename(second.id, to: "Later", in: bundle)
     equal(MachineSnapshots.checkpoint(id: second.id, in: bundle)?.name, "Later", "rename persists")
     equal(renamed.name, "Later", "rename returns new metadata")
     check(throwsError { try MachineSnapshots.rename(second.id, to: " ", in: bundle) } != nil,
           "empty rename refused")
+    check(throwsError { try MachineSnapshots.rename(second.id, to: String(repeating: "x", count: 65),
+                                                    in: bundle) } != nil,
+          "over-long rename refused")
     try MachineSnapshots.delete(second.id, in: bundle)
     equal(MachineSnapshots.list(in: bundle).map(\.id), [cp.id], "delete removes from list")
     check(!exists(bundle.checkpointDirectory(id: second.id)), "deleted folder gone")
+
+    // Default names never repeat one still listed: take 1, 2, delete 1, take → 1 again.
+    let c1 = try MachineSnapshots.create(in: bundle)
+    let c2 = try MachineSnapshots.create(in: bundle)
+    equal([c1.name, c2.name], ["Checkpoint 1", "Checkpoint 2"], "default names count up")
+    try MachineSnapshots.delete(c1.id, in: bundle)
+    let c3 = try MachineSnapshots.create(in: bundle)
+    equal(c3.name, "Checkpoint 1", "delete then take reuses the free name")
+    let c4 = try MachineSnapshots.create(in: bundle)
+    equal(c4.name, "Checkpoint 3", "…and skips names in use")
+    for c in [c2, c3, c4] { try MachineSnapshots.delete(c.id, in: bundle) }
 
     // Mutate everything a revert must roll back, plus labels it must keep.
     try snapWrite(disk, "changed!")

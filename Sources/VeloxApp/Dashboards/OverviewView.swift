@@ -99,7 +99,7 @@ struct OverviewView: View {
             .padding(Theme.pagePadding)
             .frame(maxWidth: .infinity, alignment: .leading)
         }
-        .retainingStats(stats)
+        .retaining(stats)
         .task(id: model.containers.count) {
             model.refreshDiskUsage()
             await model.store.refreshDiskUsage()
@@ -275,7 +275,7 @@ private struct LiveUsageSection: View {
         VStack(spacing: Theme.gridSpacing) {
             HStack(spacing: Theme.gridSpacing) {
                 LiveMetricCard(title: "CPU", tint: .green,
-                               value: String(format: "%.0f%%", stats.totalCPU),
+                               value: Format.cpu(stats.totalCPU),
                                history: stats.cpuHistory)
                 LiveMetricCard(title: "Memory", tint: .blue,
                                value: Format.bytes(stats.totalMemBytes),

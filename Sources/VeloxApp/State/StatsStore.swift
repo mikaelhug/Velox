@@ -1,16 +1,9 @@
 import Foundation
 import VeloxCore
 
-/// The single, shared owner of live container CPU/memory stats.
-///
-/// **Why it exists:** the Containers table used to open one `docker.stats()` stream
-/// *per row* (`ContainerUsageCell`) and the Overview opened a *second* fan-out — so with
-/// N running containers you had N persistent VSOCK stats streams, re-established on every
-/// Containers↔Overview switch, plus a `.task(id: containerID)` that captured `isRunning`
-/// once and so never started streaming a container that went stopped→running. This store
-/// owns **one** stream per running container, shared by both views, driven off the
-/// running set — and only while a stats view is actually on screen (so nothing streams
-/// on Images/Volumes). It's the stats sibling of `DockerResourceStore`.
+/// The single, shared owner of live container CPU/memory stats: one stream per running
+/// container, shared by Containers and Overview, live only while retained. The stats sibling
+/// of `DockerResourceStore`.
 @MainActor
 @Observable
 final class StatsStore: Retainable {
@@ -43,39 +36,34 @@ final class StatsStore: Retainable {
     /// Per-container I/O throughput (bytes/sec), the delta of each container's cumulative
     /// counters between its last two samples. Summed across containers in `recompute()`.
     private struct IORates { var diskRead = 0.0, diskWrite = 0.0, netRx = 0.0, netTx = 0.0 }
-    private var rates: [String: IORates] = [:]
+    @ObservationIgnored private var rates: [String: IORates] = [:]
 
     /// Per-sample raw samples (NOT observed by any view) — the live source the deltas and
     /// the throttled `latest` snapshot are built from. Mutating this per sample is free:
     /// no view reads it, so it triggers no re-render.
-    private var raw: [String: ContainerStatsSample] = [:]
+    @ObservationIgnored private var raw: [String: ContainerStatsSample] = [:]
 
     /// Timestamp of the last aggregate publish, so we refresh the Overview at ~1 Hz no
     /// matter how many containers stream (each emits ~1 Hz, out of phase). Driven by the
     /// sample's own clock — still event-driven, no timer — and it keeps the graphs from
     /// re-rendering N×/sec (lean: idle/off-screen ⇒ no work; active ⇒ one redraw/sec).
-    private var lastTick: Date?
+    @ObservationIgnored private var lastTick: Date?
 
-    // Streams run only while a stats view is retained. A short grace on the last
-    // release means a Containers↔Overview switch (release-then-retain) doesn't tear
-    // down and re-establish every stream.
-    // (`RetainGate` owns the count and the grace; `tracking` mirrors its active state.)
+    /// Streams run only while retained; its grace spans a Containers↔Overview switch.
     @ObservationIgnored private var gate: RetainGate!
-    private var tracking = false
-    private var streams: [String: Task<Void, Never>] = [:]
+    /// Retires a stale observer chain across a teardown→retain cycle (`trackRunning(gen:)`).
+    @ObservationIgnored private var trackGeneration = 0
+    @ObservationIgnored private var streams: [String: Task<Void, Never>] = [:]
 
     init(docker: any DockerClientProtocol, resources: DockerResourceStore) {
         self.docker = docker
         self.resources = resources
         self.gate = RetainGate(
-            onActive: { [weak self] in
-                guard let self else { return }
-                self.tracking = true; self.trackRunning()
-            },
+            onActive: { [weak self] in self?.trackRunning() },
             onIdle: { [weak self] in self?.teardown() })
     }
 
-    // MARK: - Lifecycle (called by the stats views' keep-alive `.task`)
+    // MARK: - Lifecycle (View.retaining)
 
     func retain() { gate.retain() }
 
@@ -93,15 +81,10 @@ final class StatsStore: Retainable {
     /// container-list change, never on every stats sample.
     private func trackRunning() { trackRunning(gen: trackGeneration) }
 
-    /// `gen` retires an observer chain across a teardown→retain cycle. `withObservationTracking`
-    /// registers a ONE-SHOT observer, and `teardown()` only cleared `tracking` — it could not
-    /// unregister the one already armed. So after retain → release → retain, the stale observer
-    /// fired too, saw `tracking == true` again, and re-registered: two chains, then three, one
-    /// more per pane-switch cycle. Each duplicate ran a full `syncStreams` ending in
-    /// `recompute(force: true)`, appending an extra sample to every 90-entry sparkline — so a
-    /// single `docker run` eventually injected a dozen identical samples in one frame.
+    /// `teardown()` can't unregister an armed one-shot observer; without `gen` each
+    /// retain → release → retain added a chain, each appending duplicate sparkline samples.
     private func trackRunning(gen: Int) {
-        guard tracking, gen == trackGeneration else { return }
+        guard gate.isActive, gen == trackGeneration else { return }
         let running = withObservationTracking {
             runningIDs()
         } onChange: { [weak self] in
@@ -114,14 +97,14 @@ final class StatsStore: Retainable {
         syncStreams(running: running)
     }
 
-    private var trackGeneration = 0
-
     private func runningIDs() -> Set<String> {
         Set(resources.containers.filter(\.isRunning).map(\.id))
     }
 
     private func syncStreams(running: Set<String>) {
+        var changed = false
         for id in running where streams[id] == nil {
+            changed = true
             streams[id] = Task { [weak self, docker] in
                 for await sample in docker.stats(container: id) {
                     self?.ingest(id, sample)
@@ -129,12 +112,13 @@ final class StatsStore: Retainable {
             }
         }
         for (id, task) in streams where !running.contains(id) {
+            changed = true
             task.cancel()              // cancel unwinds an idle stats read promptly on shutdown
             streams[id] = nil
             raw[id] = nil
             rates[id] = nil            // drop its throughput so it leaves the sum cleanly
         }
-        recompute(force: true)         // a container appeared/vanished — reflect it now
+        if changed { recompute(force: true) }  // a container appeared/vanished — reflect it now
     }
 
     private func ingest(_ id: String, _ sample: ContainerStatsSample) {
@@ -162,8 +146,8 @@ final class StatsStore: Retainable {
 
     /// Recompute the aggregates and advance the histories. Throttled to ~1 Hz by the
     /// sample clock (unless `force`d by a container add/remove) so a fleet of containers
-    /// can't drive the Overview to re-render many times a second. `latest`/`rates` are
-    /// already updated per-sample by the caller; this only governs the *published* state.
+    /// can't drive the Overview to re-render many times a second. `raw`/`rates` are already
+    /// updated per sample by `ingest`; this only governs the published state.
     private func recompute(now: Date? = nil, force: Bool = false) {
         if !force, let last = lastTick {
             let dt = (now ?? Date()).timeIntervalSince(last)
@@ -183,21 +167,15 @@ final class StatsStore: Retainable {
         totalCPU = cpu; totalMemBytes = mem
         totalDiskRead = dRead; totalDiskWrite = dWrite; totalNetRx = nRx; totalNetTx = nTx
         latest = raw   // publish the per-container snapshot the Containers table reads (1 Hz)
-        push(&cpuHistory, cpu)
-        push(&memHistory, Double(mem))
-        push(&diskReadHistory, dRead)
-        push(&diskWriteHistory, dWrite)
-        push(&netRxHistory, nRx)
-        push(&netTxHistory, nTx)
-    }
-
-    private func push(_ array: inout [Double], _ value: Double) {
-        array.append(value)
-        if array.count > historyCap { array.removeFirst(array.count - historyCap) }
+        cpuHistory.appendCapped(cpu, cap: historyCap)
+        memHistory.appendCapped(Double(mem), cap: historyCap)
+        diskReadHistory.appendCapped(dRead, cap: historyCap)
+        diskWriteHistory.appendCapped(dWrite, cap: historyCap)
+        netRxHistory.appendCapped(nRx, cap: historyCap)
+        netTxHistory.appendCapped(nTx, cap: historyCap)
     }
 
     private func teardown() {
-        tracking = false
         trackGeneration &+= 1   // retire the armed observer chain (see trackRunning(gen:))
         for task in streams.values { task.cancel() }
         streams.removeAll()

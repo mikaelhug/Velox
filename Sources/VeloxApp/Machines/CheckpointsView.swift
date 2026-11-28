@@ -4,62 +4,33 @@ import VeloxCore
 
 // MARK: - Presentation
 
-/// Every checkpoint operation goes through the session, which owns the run lock, the
-/// `VMManager` and the one busy flag (`snapshotBusy`) — never a second implementation here
-/// (§10). Each closure returns a short failure message, or nil on success.
-struct CheckpointActions {
-    /// Take a checkpoint named `name` (empty → "Checkpoint N"); the kind is
-    /// `capabilities.checkpointKind`.
-    var take: @MainActor (_ session: MachineSession, _ name: String) async -> String?
-    /// Revert to checkpoint `id`. `checkpointFirst`: take a checkpoint of the current state
-    /// before reverting.
-    var revert: @MainActor (_ session: MachineSession, _ id: String, _ checkpointFirst: Bool) async -> String?
-    var rename: @MainActor (_ session: MachineSession, _ id: String, _ name: String) async -> String?
-    var delete: @MainActor (_ session: MachineSession, _ id: String) async -> String?
-
-    /// The session's own checkpoint path (`takeCheckpoint` / `revert` / `renameCheckpoint` /
-    /// `deleteCheckpoint`), which reports through `session.error`. Every surface that raises the sheet passes this.
-    static let session = CheckpointActions(
-        take: { session, name in
-            await session.takeCheckpoint(name: name) == nil ? (session.error ?? "Checkpoint failed.") : nil
-        },
-        revert: { session, id, checkpointFirst in
-            await session.revert(to: id, checkpointFirst: checkpointFirst)
-            return session.error
-        },
-        rename: { session, id, name in
-            await session.renameCheckpoint(id, to: name)
-            return session.error
-        },
-        delete: { session, id in
-            await session.deleteCheckpoint(id)
-            return session.error
-        })
-}
-
 extension View {
     /// The Checkpoints sheet for one VM. Raise it by setting `session` (window toolbar, table
     /// context menu); it clears it on Done.
-    func checkpointsSheet(_ session: Binding<MachineSession?>, actions: CheckpointActions) -> some View {
-        sheet(item: session) { session in
-            CheckpointsView(session: session, actions: actions)
-        }
+    func checkpointsSheet(_ session: Binding<MachineSession?>) -> some View {
+        sheet(item: session) { CheckpointsView(session: $0) }
     }
 }
 
 // MARK: - Sheet
 
 /// Thumbnail, name, date and kind per checkpoint; Take, Revert, Rename, Delete. Permissions
-/// come only from `MachineCapabilities` (the view renders them, never re-derives them).
+/// come only from `MachineCapabilities` (the view renders them, never re-derives them), and
+/// every operation goes through the session, which owns the run lock and the one busy flag
+/// (`snapshotBusy`) — never a second implementation here (§10). The list is the session's
+/// (`checkpoints`, re-read with its bundle facts): nothing here reads the folder.
 struct CheckpointsView: View {
+    /// The checkpoint symbol on every surface (toolbars, menus, this sheet).
+    static let symbol = "clock.arrow.trianglehead.counterclockwise.rotate.90"
+
     let session: MachineSession
-    let actions: CheckpointActions
 
     @Environment(\.dismiss) private var dismiss
-    @State private var checkpoints: [MachineCheckpoint] = []
+    /// By checkpoint id. A checkpoint's thumbnail never changes, so each is read once.
     @State private var thumbnails: [String: NSImage] = [:]
-    @State private var loaded = false
     @State private var selection: MachineCheckpoint.ID?
+    /// An operation from this sheet is running; `working` is its label, if it has one.
+    @State private var running = false
     @State private var working: String?
     @State private var failure: String?
     @State private var prompt: Prompt?
@@ -74,20 +45,12 @@ struct CheckpointsView: View {
 
     private var caps: MachineCapabilities { session.capabilities }
     /// Nothing running here or on another surface (menu bar, table, toolbar) for this VM.
-    private var idle: Bool { working == nil && !session.snapshotBusy }
+    private var idle: Bool { !running && !session.snapshotBusy }
+    private var checkpoints: [MachineCheckpoint] { session.checkpoints }
     private var selected: MachineCheckpoint? { checkpoint(selection) }
     private func checkpoint(_ id: String?) -> MachineCheckpoint? {
         id.flatMap { id in checkpoints.first { $0.id == id } }
     }
-
-    /// What a list reload follows: the session's own changes (a checkpoint it took, a revert,
-    /// a stop) are the events — nothing polls the folder.
-    private struct ReloadKey: Equatable {
-        let count: Int
-        let state: MachineRunState
-        let revision: Int
-    }
-    @State private var revision = 0
 
     var body: some View {
         VStack(spacing: 0) {
@@ -98,8 +61,9 @@ struct CheckpointsView: View {
             footer
         }
         .frame(minWidth: 520, idealWidth: 560, minHeight: 360, idealHeight: 440)
-        .task(id: ReloadKey(count: session.checkpointCount, state: session.state, revision: revision)) {
-            await reload()
+        .task(id: checkpoints.map(\.id)) { await loadThumbnails() }
+        .onChange(of: checkpoints.map(\.id)) { _, ids in
+            if let selection, !ids.contains(selection) { self.selection = nil }
         }
         .alert(textPromptTitle, isPresented: showing { $0 == .take || $0.isRename }) {
             TextField("Name", text: $text)
@@ -143,17 +107,18 @@ struct CheckpointsView: View {
                 Text(session.name).font(.subheadline).foregroundStyle(.secondary)
             }
             Spacer()
-            if let working {
+            if !idle {
                 ProgressView().controlSize(.small)
-                Text(working).foregroundStyle(.secondary)
+                if let label = working ?? (session.snapshotBusy ? MachineStatus.vm(session).text : nil) {
+                    Text(label).foregroundStyle(.secondary)
+                }
             }
             Button {
                 text = ""
                 prompt = .take
             } label: {
-                Label("Take", systemImage: "camera.badge.clock")
+                Label("Take", systemImage: "camera")
             }
-            .buttonStyle(.glassProminent)
             .disabled(!caps.checkpoint.isAllowed || !idle)
             .help(caps.checkpoint.reason ?? takeHelp)
         }
@@ -161,10 +126,8 @@ struct CheckpointsView: View {
     }
 
     @ViewBuilder private var content: some View {
-        if !loaded {
-            ProgressView().frame(maxWidth: .infinity, maxHeight: .infinity)
-        } else if checkpoints.isEmpty {
-            ContentUnavailableView("No Checkpoints", systemImage: "clock.arrow.circlepath",
+        if checkpoints.isEmpty {
+            ContentUnavailableView("No Checkpoints", systemImage: Self.symbol,
                                    description: Text(caps.checkpoint.reason ?? "Take one to save this state."))
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
         } else {
@@ -188,10 +151,12 @@ struct CheckpointsView: View {
         Button("Revert…") { askRevert(cp) }
             .disabled(!caps.revert.isAllowed || !idle)
         Button("Rename…") { text = cp.name; prompt = .rename(cp) }
-            .disabled(!idle)
+            .disabled(!caps.manageCheckpoints.isAllowed || !idle)
+            .help(caps.manageCheckpoints.reason ?? "")
         Divider()
         Button("Delete…", role: .destructive) { prompt = .delete(cp) }
-            .disabled(!idle)
+            .disabled(!caps.manageCheckpoints.isAllowed || !idle)
+            .help(caps.manageCheckpoints.reason ?? "")
     }
 
     private var footer: some View {
@@ -202,9 +167,11 @@ struct CheckpointsView: View {
             Button("Rename…") {
                 if let selected { text = selected.name; prompt = .rename(selected) }
             }
-            .disabled(selected == nil || !idle)
+            .disabled(selected == nil || !caps.manageCheckpoints.isAllowed || !idle)
+            .help(caps.manageCheckpoints.reason ?? "")
             Button("Delete…", role: .destructive) { if let selected { prompt = .delete(selected) } }
-                .disabled(selected == nil || !idle)
+                .disabled(selected == nil || !caps.manageCheckpoints.isAllowed || !idle)
+                .help(caps.manageCheckpoints.reason ?? "")
             Spacer()
             Button("Done") { dismiss() }
                 .keyboardShortcut(.defaultAction)
@@ -255,12 +222,15 @@ struct CheckpointsView: View {
         prompt = nil
         switch current {
         case .take:
-            run(caps.checkpointKind == .live ? "Saving…" : "Taking…") {
-                await actions.take(session, name)
+            run("Taking checkpoint…") {
+                await session.takeCheckpoint(name: name) == nil ? (session.error ?? "Checkpoint failed.") : nil
             }
         case .rename(let cp):
             let id = cp.id
-            run(nil) { await actions.rename(session, id, name) }
+            run(nil) {
+                await session.renameCheckpoint(id, to: name)
+                return session.error
+            }
         default:
             break
         }
@@ -269,47 +239,58 @@ struct CheckpointsView: View {
     private func revert(_ cp: MachineCheckpoint, checkpointFirst: Bool) {
         prompt = nil
         let id = cp.id
-        run("Reverting…") { await actions.revert(session, id, checkpointFirst) }
+        // Checkpoint first: the session's activity labels each phase.
+        run(checkpointFirst ? nil : "Reverting…") {
+            await session.revert(to: id, checkpointFirst: checkpointFirst)
+            return session.error
+        }
     }
 
     private func delete(_ cp: MachineCheckpoint) {
         prompt = nil
         let id = cp.id
         if selection == id { selection = nil }
-        run("Deleting…") { await actions.delete(session, id) }
-    }
-
-    /// One operation at a time; then refresh the session's counts (capabilities) and the list.
-    private func run(_ label: String?, _ op: @escaping @MainActor () async -> String?) {
-        guard idle else { return }
-        working = label ?? ""
-        failure = nil
-        Task { @MainActor in
-            let message = await op()
-            working = nil
-            if let message { failure = message }
-            session.refreshBundleFacts()
-            revision &+= 1
+        run("Deleting…") {
+            await session.deleteCheckpoint(id)
+            return session.error
         }
     }
 
-    /// Read the list and the thumbnails' bytes off the main actor; build images on main.
-    private func reload() async {
+    /// One operation at a time. The session re-reads its checkpoints when it finishes.
+    private func run(_ label: String?, _ op: @escaping @MainActor () async -> String?) {
+        guard idle else { return }
+        running = true
+        working = label
+        failure = nil
+        Task { @MainActor in
+            let message = await op()
+            running = false
+            working = nil
+            // The alert reports it; clear it so the window banner doesn't repeat it.
+            if let message { failure = message; session.clearMessages() }
+        }
+    }
+
+    /// Read the PNGs of checkpoints not shown yet off main; drop those of deleted ones.
+    private func loadThumbnails() async {
+        let ids = Set(checkpoints.map(\.id))
+        thumbnails = thumbnails.filter { ids.contains($0.key) }
+        let missing = ids.subtracting(thumbnails.keys)
+        guard !missing.isEmpty else { return }
         let bundle = session.bundle
-        let (list, pngs) = await Task.detached(priority: .userInitiated) {
-            let list = MachineSnapshots.list(in: bundle)
+        let pngs = await Task.detached(priority: .utility) {
             var pngs: [String: Data] = [:]
-            for cp in list {
-                if let data = try? Data(contentsOf: bundle.checkpointLayout(id: cp.id).thumbnailURL) {
-                    pngs[cp.id] = data
+            for id in missing {
+                if let data = try? Data(contentsOf: bundle.checkpointLayout(id: id).thumbnailURL) {
+                    pngs[id] = data
                 }
             }
-            return (list, pngs)
+            return pngs
         }.value
-        checkpoints = list
-        thumbnails = pngs.compactMapValues { NSImage(data: $0) }
-        if let selection, !list.contains(where: { $0.id == selection }) { self.selection = nil }
-        loaded = true
+        guard !Task.isCancelled else { return }
+        for (id, data) in pngs where ids.contains(id) {
+            thumbnails[id] = NSImage(data: data)
+        }
     }
 }
 
@@ -343,7 +324,7 @@ private struct CheckpointRow: View {
 
             VStack(alignment: .leading, spacing: 2) {
                 Text(checkpoint.name).lineLimit(1)
-                Text(checkpoint.created, format: .dateTime.day().month().year().hour().minute())
+                Text(checkpoint.created.formatted(date: .abbreviated, time: .shortened))
                     .font(.caption)
                     .foregroundStyle(.secondary)
             }
@@ -355,10 +336,10 @@ private struct CheckpointRow: View {
 }
 
 /// "Live" / "Disk only" / "Powered off".
-struct CheckpointKindBadge: View {
+private struct CheckpointKindBadge: View {
     let kind: CheckpointKind
 
-    static func label(_ kind: CheckpointKind) -> String {
+    private static func label(_ kind: CheckpointKind) -> String {
         switch kind {
         case .live: return "Live"
         case .diskOnly: return "Disk only"
@@ -368,11 +349,15 @@ struct CheckpointKindBadge: View {
 
     var body: some View {
         Text(Self.label(kind))
-            .font(.caption)
-            .padding(.horizontal, 8)
-            .padding(.vertical, 2)
-            .foregroundStyle(kind == .live ? Color.green : Color.secondary)
-            .glassEffect(.regular, in: .capsule)
-            .help(kind == .live ? "Revert resumes." : "Revert cold boots.")
+            .statusCapsule(tint: kind == .live ? .green : .secondary)
+            .help(Self.revertHelp(kind))
+    }
+
+    private static func revertHelp(_ kind: CheckpointKind) -> String {
+        switch kind {
+        case .live: return "Revert resumes."
+        case .diskOnly: return "Revert cold boots."
+        case .poweredOff: return "Revert stays off."
+        }
     }
 }

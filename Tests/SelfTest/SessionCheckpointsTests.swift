@@ -1,19 +1,15 @@
 import Foundation
 import VeloxCore
 
-// P2 session checkpoints. `velox-selftest` links only VeloxCore, so this cannot call
-// `MachineSession` (VeloxApp): it pins the core contract `MachineSession.checkpointOffline`
-// is built on, step for step, for a *suspended* VM (prepare `.live` under the run lock →
-// clone `Suspended.vzvmsave` into the staging state → captureDisks → thumbnail → commit), and
-// the revert the session boots from. Keep the two in step until the recipe moves into
-// VeloxCore. Pins: the suspended state survives the checkpoint (a clone, never a move), the
-// checkpoint is `.live` and restorable, and reverting hands back its state while discarding
+// Session checkpoints: `MachineSnapshots.create` on a *suspended* VM, the one offline recipe
+// the session calls. Pins: the suspended state survives the checkpoint (a clone, never a move),
+// the checkpoint is `.live` and restorable, and reverting hands back its state while discarding
 // the bundle's.
 
-@MainActor func runP2SessionCheckpointsTests() {
+@MainActor func runSessionCheckpointsTests() {
     section("Session checkpoints (suspended → live checkpoint → revert)")
     let fm = FileManager.default
-    let dir = fm.temporaryDirectory.appendingPathComponent("velox-p2-checkpoints-\(getpid())")
+    let dir = fm.temporaryDirectory.appendingPathComponent("velox-session-checkpoints-\(getpid())")
     try? fm.removeItem(at: dir)
     defer { try? fm.removeItem(at: dir) }
 
@@ -43,20 +39,14 @@ import VeloxCore
     try? Data("RAM-1".utf8).write(to: bundle.savedStateStagingURL)
     check((try? MachineSnapshots.commitSavedState(bundle, spec: spec)) != nil, "commit saved state")
     try? Data("png".utf8).write(to: bundle.thumbnailURL)
-    guard case .restore(let state) = MachineSnapshots.resumePlan(bundle, spec: spec) else {
+    guard case .restore = MachineSnapshots.resumePlan(bundle, spec: spec) else {
         check(false, "suspended state is restorable"); return
     }
 
     // The offline live checkpoint, as the session takes it.
     var made: MachineCheckpoint?
     do {
-        let lock = try bundle.acquireRunLock(name: spec.name)
-        defer { lock.release() }
-        let pending = try MachineSnapshots.prepare(in: bundle, kind: .live, holding: lock)
-        try Storage.cloneDataDisk(from: state, to: pending.stateURL, requireClone: true, flush: .after)
-        try pending.captureDisks()
-        try? fm.copyItem(at: bundle.thumbnailURL, to: pending.thumbnailURL)
-        made = try pending.commit()
+        made = try MachineSnapshots.create(in: bundle)
     } catch {
         check(false, "offline live checkpoint: \(error)")
     }

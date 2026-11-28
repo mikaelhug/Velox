@@ -38,7 +38,7 @@ import VeloxCore
     manager.onStateChange { states.append($0) }
     for (name, op) in [
         ("pause", manager.pause), ("resume", manager.resume),
-        ("save", { manager.save(to: url, completion: $0) }),
+        ("save", { manager.save(to: url, refusing: "suspend", completion: $0) }),
         ("requestStop", manager.requestStop),
         ("detachUSB", { manager.detachUSB(UUID(), completion: $0) }),
     ] as [(String, (@escaping @Sendable (Result<Void, Error>) -> Void) -> Void)] {
@@ -71,6 +71,7 @@ import VeloxCore
     check(adaptor == nil, "makeViewAdaptor without a VM → nil")
 
     equal(VMManager.stateName(.paused), "paused", "stateName is short")
+    equal(VMManager.stateName(.error), "failed", "error state reads failed")
     runVMManagerStopRetryTests()
     runVMManagerStaleCallbackTests()
 }

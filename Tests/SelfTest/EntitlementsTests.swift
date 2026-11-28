@@ -5,15 +5,15 @@ import Virtualization
 
 // Signed-build features: the runtime entitlement check, bridged networking and USB passthrough.
 // The selftest binary is never provisioned, so the gated paths are exercised in their
-// "Requires signed build" form; the pure pieces (value rule, descriptor parse, matching, error
-// text) are tested directly.
+// "Not available in this build." form; the pure pieces (value rule, descriptor parse, device
+// info, error text) are tested directly.
 
 @MainActor func runEntitlementsTests() {
     entitlementRuleTests()
     entitlementFileTests()
     bridgedNetworkingTests()
     usbDescriptorTests()
-    usbMatchTests()
+    usbInfoTests()
     usbPassthroughGateTests()
 }
 
@@ -36,7 +36,7 @@ import Virtualization
     equal(Entitlements.has(.vmNetworking), Entitlements.has(.vmNetworking), "cached answer is stable")
     let cap = Entitlements.capability(for: .vmNetworking)
     check(!cap.isAllowed, "unentitled capability is blocked")
-    equal(cap.reason, "Requires signed build.", "short unsigned reason")
+    equal(cap.reason, "Not available in this build.", "short unsigned reason")
     check(Entitlements.value(for: "dev.velox.no-such-entitlement") == nil, "unknown key reads nil")
     equal(Entitlement.usbAccessory.rawValue, "com.apple.developer.accessory-access.usb", "USB key")
     equal(Entitlement.vmNetworking.rawValue, "com.apple.vm.networking", "bridged key")
@@ -82,17 +82,11 @@ import Virtualization
 
     check(!BridgedNetworking.availability.isAllowed, "bridged unavailable on this build")
     equal(BridgedNetworking.interfaces(), [], "no interfaces listed when unentitled")
-    equal(BridgedNetworking.startBlocker(interface: "en0"), "Requires signed build.", "unentitled blocker")
-    equal(BridgedNetworking.startBlocker(interface: "en0", entitled: true, available: list), nil, "present: ok")
-    equal(BridgedNetworking.startBlocker(interface: "en7", entitled: true, available: list),
-          "en7 not available.", "unplugged adapter blocks")
-    equal(BridgedNetworking.startBlocker(interface: nil, entitled: true, available: list),
-          "No interface selected.", "nothing chosen")
     do {
         _ = try BridgedNetworking.attachment(interface: "en0")
         check(false, "attachment refuses when unentitled")
     } catch {
-        equal(error.localizedDescription, "Requires signed build.", "attachment refuses when unentitled")
+        equal(error.localizedDescription, "Not available in this build.", "attachment refuses when unentitled")
     }
 }
 
@@ -114,10 +108,10 @@ import Virtualization
     check(USBDeviceDescriptor(data: Data(short)) == nil, "bLength < 18 rejected")
 }
 
-@MainActor private func usbMatchTests() {
-    section("USB matching")
+@MainActor private func usbInfoTests() {
+    section("USB device info")
     let desc = USBDeviceDescriptor(vendorID: 0x0781, productID: 0x5581)
-    let a = USBAccessoryInfo(id: 10, descriptor: desc, product: "Ultra", manufacturer: "SanDisk", serialNumber: "AAA")
+    let a = USBAccessoryInfo(id: 10, descriptor: desc, product: " Ultra ", manufacturer: "SanDisk", serialNumber: "AAA")
     let b = USBAccessoryInfo(id: 11, descriptor: desc, product: "Ultra", manufacturer: " ", serialNumber: "BBB")
     let anon1 = USBAccessoryInfo(id: 12, descriptor: USBDeviceDescriptor(vendorID: 1, productID: 2),
                                  product: nil, manufacturer: nil, serialNumber: "")
@@ -126,43 +120,33 @@ import Virtualization
     equal(anon1.name, "0001:0002", "no product string: vid:pid")
     equal(anon1.serialNumber, nil, "empty serial is nil")
     equal(b.manufacturer, nil, "blank manufacturer is nil")
-
-    let ma = a.match
-    check(ma.matches(a) && !ma.matches(b), "serial tells identical sticks apart")
-    equal(ma.resolve(in: [b, a, anon1])?.id, 10, "resolve finds the serial match")
-    let replug = USBAccessoryInfo(id: 99, descriptor: desc, product: "Ultra", manufacturer: nil, serialNumber: "AAA")
-    check(ma.matches(replug), "a replug (new registry id) still matches")
-    let noSerial = USBDeviceMatch(vendorID: 0x0781, productID: 0x5581)
-    check(noSerial.matches(a) && noSerial.matches(b), "serial-less match is vid:pid")
-    equal(noSerial.resolve(in: [a, b]), nil, "ambiguous: two candidates resolve to none")
-    equal(anon1.match.resolve(in: [anon1, anon2]), nil, "two serial-less twins: ambiguous")
-    equal(ma.resolve(in: []), nil, "unplugged: none")
-
-    let json = (try? JSONEncoder().encode(ma)).flatMap { try? JSONDecoder().decode(USBDeviceMatch.self, from: $0) }
-    equal(json, ma, "match round-trips through JSON")
-    let minimal = try? JSONDecoder().decode(USBDeviceMatch.self, from: Data(#"{"vendorID":1,"productID":2}"#.utf8))
-    equal(minimal, USBDeviceMatch(vendorID: 1, productID: 2), "optional fields may be absent")
+    equal(a.name, "Ultra", "product string trimmed")
+    equal(anon2.name, "0001:0002", "blank product string: vid:pid")
 }
 
 @MainActor private func usbPassthroughGateTests() {
     section("USB passthrough gate")
     check(!USBPassthrough.availability.isAllowed, "USB unavailable on this build")
-    equal(USBPassthrough.availability.reason, "Requires signed build.", "short reason")
+    equal(USBPassthrough.availability.reason, "Not available in this build.", "short reason")
     let monitor = USBAccessoryMonitor.shared
-    monitor.start()
-    check(!monitor.isListening, "monitor stays idle when unentitled")
+    monitor.gate.retain()
+    check(monitor.gate.isActive, "gate active while retained")
     equal(monitor.devices, [], "no devices when unentitled")
-    monitor.stop()
+    monitor.gate.reset()
+    check(!monitor.gate.isActive, "gate idle after reset")
 
     func msg(_ domain: String, _ code: Int) -> String {
         USBPassthrough.message(for: NSError(domain: domain, code: code))
     }
     equal(msg(AAErrorDomain, AAError.Code.accessoryNotAccessible.rawValue), "In use by another app.", "AA busy")
     equal(msg(AAErrorDomain, AAError.Code.invalidAccessoryState.rawValue), "Device not ready.", "AA state")
+    equal(msg(AAErrorDomain, AAError.Code.accessoryListenerAlreadyRegistered.rawValue),
+          "Device busy. Try again.", "AA listener busy")
     equal(msg(VZErrorDomain, VZError.Code.deviceAlreadyAttached.rawValue), "Already attached.", "VZ already attached")
     equal(msg(VZErrorDomain, VZError.Code.deviceNotFound.rawValue), "Device not found.", "VZ not found")
-    equal(msg(VZErrorDomain, VZError.Code.usbControllerNotFound.rawValue), "No USB controller",
+    equal(msg(VZErrorDomain, VZError.Code.usbControllerNotFound.rawValue), USBPassthrough.noControllerReason,
           "same wording as VMManager.attachUSB")
-    equal(USBPassthrough.message(for: VeloxError.machine("Requires signed build.")),
-          "Requires signed build.", "VeloxError passes through")
+    equal(USBPassthrough.noControllerReason, "No USB controller.", "ends with a period")
+    equal(USBPassthrough.message(for: VeloxError.machine("Not available in this build.")),
+          "Not available in this build.", "VeloxError passes through")
 }

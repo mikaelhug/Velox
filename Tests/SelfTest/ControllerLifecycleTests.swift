@@ -14,7 +14,7 @@ import VeloxCore
     }
 
     let d = VeloxConfig.default
-    equal(d.machineQuitPolicy, .keepRunning, "default quit policy is Keep running")
+    equal(d.machineQuitPolicy, .keepRunning, "default quit policy is Keep Running")
     check(d.machineFolder == nil, "default VM folder is nil (~/.velox/machines)")
     equal(d.machineFolderURL.standardizedFileURL, Paths.machines.standardizedFileURL,
           "nil folder resolves to Paths.machines")
@@ -59,4 +59,13 @@ import VeloxCore
     changed.machineFolder = "/tmp/vms"
     equal(changed.bootSignature(), VeloxConfig.default.bootSignature(),
           "quit policy and VM folder are not in bootSignature")
+
+    section("QuitPlan.Action.mayAskUser")
+    check(QuitPlan.Action.suspend.mayAskUser, "a suspend may fail into the prompt")
+    check(QuitPlan.Action.shutDown(deadline: 30, onTimeout: .askUser).mayAskUser,
+          "an ask-user shutdown with a deadline may ask")
+    check(!QuitPlan.Action.shutDown(deadline: 0, onTimeout: .askUser).mayAskUser,
+          "no deadline: never times out into the prompt")
+    check(!QuitPlan.Action.shutDown(deadline: 30, onTimeout: .forceStop).mayAskUser,
+          "a force-stop shutdown never asks")
 }

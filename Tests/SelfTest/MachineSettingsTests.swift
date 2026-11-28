@@ -102,7 +102,7 @@ import VeloxCore
         var cpu = created
         cpu.cpuCount += 1
         equal(fails { try MachineOperations.editSpec(id: id, base: created, draft: cpu) },
-              "Discards the suspended state.", "hardware edit asks before discarding a saved state")
+              "VM is suspended. Try again.", "hardware edit asks before discarding a saved state")
         check(bundle.hasSavedState, "saved state kept without consent")
         let written = try? MachineOperations.editSpec(id: id, base: created, draft: cpu,
                                                       discardingSavedState: true)

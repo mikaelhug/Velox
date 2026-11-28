@@ -32,7 +32,13 @@ enum AppPresence {
     private(set) static var isInBackground = false
 
     /// `UserDefaults` key for the one-time "keeps running" notice.
-    private static let noticeShownKey = "machines.backgroundNoticeShown"
+    nonisolated private static let noticeShownKey = "machines.backgroundNoticeShown"
+    /// Whether the notice can be a notification; read when the first VM starts
+    /// (`prepareBackgroundNotice`), never asked for at quit.
+    private static var notificationsAllowed = false
+    /// The notice's text, shared by the alert and the notification.
+    nonisolated private static let noticeTitle = "Velox is still running"
+    nonisolated private static let noticeBody = "VMs stay on. Quit from the menu bar."
 
     // MARK: - Setup
 
@@ -43,7 +49,7 @@ enum AppPresence {
         // `.veloxvm` document): run them now, so every such request still ends with a window.
         let queued = pending
         pending.removeAll()
-        for body in queued { _ = open(body) }
+        for body in queued { open(body) }
     }
 
     /// Opens requested before `capture(_:)` ran, in order.
@@ -75,10 +81,10 @@ enum AppPresence {
     /// Background mode: close every window (VMs and their adaptors live in the sessions, so a
     /// VM window closing never stops its VM) and drop the Dock icon.
     static func enterBackground() {
+        showBackgroundNoticeOnce()   // first: an alert must come before the windows close
         for window in NSApp.windows where isUserWindow(window) { window.close() }
         NSApp.setActivationPolicy(.accessory)
         isInBackground = true
-        showBackgroundNoticeOnce()
     }
 
     /// Back to a normal app with a Dock icon. Called before opening any window.
@@ -87,7 +93,7 @@ enum AppPresence {
         isInBackground = false
     }
 
-    /// A window appeared (scene `onAppear`, or a window became key): leave background mode.
+    /// A user window became key or main (`installObservers`): leave background mode.
     static func windowAppeared() {
         guard isInBackground || NSApp.activationPolicy() != .regular else { return }
         comeForward()
@@ -95,56 +101,88 @@ enum AppPresence {
 
     // MARK: - Opening windows
 
-    /// The dashboard. False when no action has been captured yet (very early launch): the
-    /// open is queued and runs at `capture(_:)`.
-    @discardableResult
-    static func openDashboard() -> Bool {
+    /// The dashboard. Before `capture(_:)` (very early launch) the open is queued.
+    static func openDashboard() {
         open { $0(id: WindowID.dashboard) }
     }
 
     /// One VM's window (a second call focuses the existing one).
-    @discardableResult
-    static func openMachine(id: String) -> Bool {
+    static func openMachine(id: String) {
         open { $0(id: WindowID.machine, value: MachineWindowTarget(machineID: id)) }
     }
 
-    private static func open(_ body: @escaping (OpenWindowAction) -> Void) -> Bool {
+    /// The app's Settings window.
+    static func openSettings() {
+        open { $0(id: WindowID.settings) }
+    }
+
+    /// One VM's settings window (a second call focuses the existing one).
+    static func openMachineSettings(id: String) {
+        open { $0(id: WindowID.machineSettings, value: MachineSettingsTarget(machineID: id)) }
+    }
+
+    private static func open(_ body: @escaping (OpenWindowAction) -> Void) {
         guard let action = openWindowAction else {
             pending.append(body)
-            return false
+            return
         }
         comeForward()
         body(action)
         // Cooperative activation: a request from another process may not bring Velox forward
         // (S8 gotcha 3). Never treat `isActive` as proof the window opened.
         NSApp.activate()
-        return true
     }
 
     // MARK: - Notice
 
     /// Once per user: an AppleScript `quit` that put Velox in the background got -128 "User
-    /// canceled", and a Dock Quit with no visible effect is confusing. Short, §13.
+    /// canceled", and a Dock Quit with no visible effect is confusing. A notification when
+    /// they are allowed, otherwise an alert. Short, §13.
     private static func showBackgroundNoticeOnce() {
         let defaults = UserDefaults.standard
         guard !defaults.bool(forKey: noticeShownKey), Bundle.main.bundleIdentifier != nil else {
             return
         }
-        defaults.set(true, forKey: noticeShownKey)
-        postNotice()
+        if notificationsAllowed {
+            postNotice()
+            return
+        }
+        let alert = NSAlert()
+        alert.messageText = noticeTitle
+        alert.informativeText = noticeBody
+        alert.alertStyle = .informational
+        alert.showsSuppressionButton = true
+        alert.suppressionButton?.state = .on
+        NSApp.activate()
+        alert.runModal()
+        if alert.suppressionButton?.state == .on { defaults.set(true, forKey: noticeShownKey) }
     }
 
-    /// Nonisolated on purpose: the completion runs on a UserNotifications queue, and a closure
+    /// Read whether the notice may be a notification, ahead of the quit that shows it. Called
+    /// when the first VM starts (`MachineController.recount`): only a running VM puts Velox in
+    /// the background. Nothing to read once the notice was shown.
+    static func prepareBackgroundNotice() {
+        guard !UserDefaults.standard.bool(forKey: noticeShownKey) else { return }
+        readNotificationSettings()
+    }
+
+    /// Nonisolated on purpose: the completions run on a UserNotifications queue, and a closure
     /// formed in a `@MainActor` context would trap there (S7).
+    nonisolated private static func readNotificationSettings() {
+        guard Bundle.main.bundleIdentifier != nil else { return }
+        UNUserNotificationCenter.current().getNotificationSettings { settings in
+            let allowed = [.authorized, .provisional].contains(settings.authorizationStatus)
+            Task { @MainActor in notificationsAllowed = allowed }
+        }
+    }
+
     nonisolated private static func postNotice() {
-        let center = UNUserNotificationCenter.current()
-        center.requestAuthorization(options: [.alert]) { granted, _ in
-            guard granted else { return }
-            let content = UNMutableNotificationContent()
-            content.title = "Velox is still running"
-            content.body = "VMs keep running. Quit from the menu bar."
-            UNUserNotificationCenter.current().add(
-                UNNotificationRequest(identifier: "velox.background", content: content, trigger: nil))
+        let content = UNMutableNotificationContent()
+        content.title = noticeTitle
+        content.body = noticeBody
+        let request = UNNotificationRequest(identifier: "velox.background", content: content, trigger: nil)
+        UNUserNotificationCenter.current().add(request) { error in
+            if error == nil { UserDefaults.standard.set(true, forKey: noticeShownKey) }
         }
     }
 }

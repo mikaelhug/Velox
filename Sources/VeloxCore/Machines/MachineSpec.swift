@@ -4,16 +4,8 @@ import Virtualization
 
 /// Everything Velox knows about one virtual machine: the bundle's `config.json`.
 ///
-/// **The configuration builder is a pure function of this spec + the bundle** (S2): every VZ
-/// save/restore mismatch — a fresh machine identifier, a different MAC, one more device, a
-/// different RAM size, a display size re-read from the current screen — fails the same way,
-/// `VZErrorDomain 12 "invalid argument"`, with no hint of which field differed. So nothing
-/// hardware-shaped may be chosen at build time: the machine identifier and the MAC are minted
-/// once, here, at creation (`defaults(for:)`, `duplicated(name:)`) — the builder never mints, and
-/// fails on a spec missing one. The macOS hardware model is the one exception: it comes from the
-/// restore image, so the installer records it. The display's pixel size and PPI are stored in the
-/// spec and replayed on every boot; a macOS guest boots at `DisplaySpec.default(for: .macOS)`
-/// (1920x1200) and the display is never re-sized from the host screen.
+/// Hardware identity (machine identifier, MAC, display size) is minted once here and replayed
+/// on every build; see `MachineConfigurationBuilder` for why (S2).
 ///
 /// Decoding is tolerant like `VeloxConfig`: a missing key takes its default, so a spec written
 /// by an older or newer Velox still opens. `validate()` is where the rules live — enforced where
@@ -69,8 +61,6 @@ public struct MachineSpec: Codable, Sendable, Equatable, Identifiable {
     /// Persisted hardware identity — the half of the spec VZ checks hardest on restore.
     public var identity: Identity
     public var notes: String
-    /// SF Symbol name for the row and window; nil = the guest's default.
-    public var icon: String?
     public var created: Date
     /// When this VM first booted, or nil if it never has. A missing disk on a VM that has booted
     /// is an unplugged drive (fail loudly), never an invitation to create a blank one.
@@ -89,7 +79,7 @@ public struct MachineSpec: Codable, Sendable, Equatable, Identifiable {
         guest != .macOS || firstBootedAt != nil || installCompletedAt != nil
     }
 
-    public init(id: String = MachineSpec.newID(), name: String, guest: Guest,
+    public init(id: String = ShortID.make(), name: String, guest: Guest,
                 cpuCount: Int, memoryBytes: UInt64, display: DisplaySpec,
                 disks: [DiskSpec], installMedia: InstallMedia? = nil,
                 network: NetworkSpec, shares: [ShareSpec] = [],
@@ -97,7 +87,7 @@ public struct MachineSpec: Codable, Sendable, Equatable, Identifiable {
                 rosetta: Bool = false, nestedVirtualization: Bool = false,
                 secureBoot: Bool = false, pointer: PointingDevice? = nil,
                 capturesSystemKeys: Bool = false, timeMachineExcluded: Bool = true,
-                identity: Identity = Identity(), notes: String = "", icon: String? = nil,
+                identity: Identity = Identity(), notes: String = "",
                 created: Date = Date(), firstBootedAt: Date? = nil,
                 installCompletedAt: Date? = nil, lastBooted: Date? = nil) {
         self.version = Self.currentVersion
@@ -122,10 +112,7 @@ public struct MachineSpec: Codable, Sendable, Equatable, Identifiable {
         self.timeMachineExcluded = timeMachineExcluded
         self.identity = identity
         self.notes = notes
-        self.icon = icon
-        // Whole seconds: the manifest coder writes ISO-8601 without fractions, so a spec compares
-        // equal to itself after a save/load round trip.
-        self.created = Date(timeIntervalSince1970: created.timeIntervalSince1970.rounded(.down))
+        self.created = created.wholeSeconds
         self.firstBootedAt = firstBootedAt
         self.installCompletedAt = installCompletedAt
         self.lastBooted = lastBooted
@@ -183,6 +170,13 @@ public struct MachineSpec: Codable, Sendable, Equatable, Identifiable {
         public enum Bus: String, Codable, Sendable, CaseIterable {
             case virtio
             case nvme
+
+            public var displayName: String {
+                switch self {
+                case .virtio: return "VirtIO"
+                case .nvme: return "NVMe"
+                }
+            }
         }
 
         /// 8 hex chars; the file is `Disks/<id>.img` (`MachineBundle.diskURL`).
@@ -190,7 +184,7 @@ public struct MachineSpec: Codable, Sendable, Equatable, Identifiable {
         public var sizeBytes: UInt64
         public var bus: Bus
 
-        public init(id: String = MachineSpec.newID(), sizeBytes: UInt64, bus: Bus = .virtio) {
+        public init(id: String = ShortID.make(), sizeBytes: UInt64, bus: Bus = .virtio) {
             self.id = id
             self.sizeBytes = sizeBytes
             self.bus = bus
@@ -242,6 +236,14 @@ public struct MachineSpec: Codable, Sendable, Equatable, Identifiable {
             case vmnet
             /// Bridged to `bridgeInterface`; needs `com.apple.vm.networking` (signed builds).
             case bridged
+
+            public var displayName: String {
+                switch self {
+                case .nat: return "NAT"
+                case .vmnet: return "Velox Network"
+                case .bridged: return "Bridged"
+                }
+            }
         }
 
         public var mode: Mode
@@ -290,6 +292,13 @@ public struct MachineSpec: Codable, Sendable, Equatable, Identifiable {
         case usbScreen
         /// Mac trackpad: macOS guests, and Linux guests on macOS 27.
         case trackpad
+
+        public var displayName: String {
+            switch self {
+            case .usbScreen: return "USB Pointer"
+            case .trackpad: return "Trackpad"
+            }
+        }
 
         public static func `default`(for guest: Guest) -> PointingDevice {
             guest == .macOS ? .trackpad : .usbScreen
@@ -341,7 +350,6 @@ public struct MachineSpec: Codable, Sendable, Equatable, Identifiable {
         timeMachineExcluded = try c.decodeIfPresent(Bool.self, forKey: .timeMachineExcluded) ?? true
         identity = try c.decodeIfPresent(Identity.self, forKey: .identity) ?? Identity()
         notes = try c.decodeIfPresent(String.self, forKey: .notes) ?? ""
-        icon = try c.decodeIfPresent(String.self, forKey: .icon)
         created = try c.decodeIfPresent(Date.self, forKey: .created) ?? Date()
         firstBootedAt = try c.decodeIfPresent(Date.self, forKey: .firstBootedAt)
         installCompletedAt = try c.decodeIfPresent(Date.self, forKey: .installCompletedAt)
@@ -351,6 +359,9 @@ public struct MachineSpec: Codable, Sendable, Equatable, Identifiable {
     // MARK: - Defaults
 
     public static let gib: UInt64 = 1 << 30
+
+    /// The disks' combined virtual size (sparse: a ceiling, not what they use).
+    public var totalDiskBytes: UInt64 { disks.reduce(0) { $0 + $1.sizeBytes } }
 
     /// Minimums. macOS: what the restore images ask for (S7: 2 CPU, 4 GiB) and room for the OS.
     public static func minimumMemory(for guest: Guest) -> UInt64 {
@@ -394,13 +405,19 @@ public struct MachineSpec: Codable, Sendable, Equatable, Identifiable {
         }
     }
 
-    /// 8 random lowercase hex chars (`ShortID`).
-    public static func newID() -> String { ShortID.make() }
-
-    public static func isValidID(_ id: String) -> Bool { ShortID.isValid(id) }
-
     public static func normalized(_ name: String) -> String {
         name.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    /// The longest name `validateName` accepts, in characters.
+    public static let maxNameLength = 64
+
+    /// The one name rule (VMs, networks, checkpoints): returns the normalized name.
+    public static func validateName(_ name: String) throws -> String {
+        let clean = normalized(name)
+        if clean.isEmpty { throw VeloxError.machine("Name can't be empty.") }
+        if clean.count > maxNameLength { throw VeloxError.machine("Name is too long.") }
+        return clean
     }
 
     // MARK: - Validation
@@ -413,10 +430,8 @@ public struct MachineSpec: Codable, Sendable, Equatable, Identifiable {
     public func validate() throws {
         func fail(_ message: String) throws -> Never { throw VeloxError.machine(message) }
 
-        guard Self.isValidID(id) else { try fail("Invalid VM id.") }
-        let clean = Self.normalized(name)
-        if clean.isEmpty { try fail("Name is empty.") }
-        if clean.count > 64 { try fail("Name is too long.") }
+        guard ShortID.isValid(id) else { try fail("Invalid VM id.") }
+        _ = try Self.validateName(name)
         // Any characters are fine: the bundle's file name is sanitized (`MachineBundle.fileName`).
 
         if cpuCount < 1 || cpuCount != VMConfiguration.clampCPUCount(cpuCount) {
@@ -441,7 +456,7 @@ public struct MachineSpec: Codable, Sendable, Equatable, Identifiable {
         if disks.isEmpty { try fail("No disk.") }
         var diskIDs = Set<String>()
         for disk in disks {
-            guard Self.isValidID(disk.id) else { try fail("Invalid disk id.") }
+            guard ShortID.isValid(disk.id) else { try fail("Invalid disk id.") }
             guard diskIDs.insert(disk.id).inserted else { try fail("Duplicate disk id.") }
             // Raw images are sized in 512-byte sectors.
             if disk.sizeBytes < 1 << 30 || disk.sizeBytes % 512 != 0 {
@@ -494,29 +509,27 @@ public struct MachineSpec: Codable, Sendable, Equatable, Identifiable {
     /// the old build then cold-boots with a notice instead of failing with VZErrorDomain 12.
     public static let deviceDefaultsRevision = 1
 
-    /// SHA-256 (hex) of every spec field that shapes the built hardware, plus
-    /// `deviceDefaultsRevision` (S2 plan change 3). Stored next to a saved state and in each live
-    /// checkpoint; a mismatch at resume means "cold boot", never "attempt the restore".
+    /// Every spec field that shapes the built hardware, plus `deviceDefaultsRevision`.
     ///
-    /// Deliberately excluded — they don't reach the VZ configuration: name, notes, icon,
-    /// timestamps, `capturesSystemKeys` and `display.autoResize` (view settings),
-    /// `timeMachineExcluded` (a file attribute).
-    public var hardwareFingerprint: String {
-        struct Hardware: Encodable {
-            let revision: Int
-            let guest: Guest
-            let cpuCount: Int
-            let memoryBytes: UInt64
-            let width: Int, height: Int, ppi: Int, hdr: Bool
-            let disks: [DiskSpec]
-            let media: String?
-            let mode: NetworkSpec.Mode, networkID: String?, bridge: String?, mac: String
-            let shares: [ShareSpec]
-            let audioOutput: Bool, audioInput: Bool, clipboard: Bool, rosetta: Bool
-            let nested: Bool, secureBoot: Bool, pointer: PointingDevice
-            let identity: Identity
-        }
-        let hw = Hardware(
+    /// Deliberately excluded — they don't reach the VZ configuration: timestamps and the
+    /// `adoptViewFields` set (name, notes, view settings, `timeMachineExcluded`).
+    struct HardwareKey: Equatable, Encodable {
+        let revision: Int
+        let guest: Guest
+        let cpuCount: Int
+        let memoryBytes: UInt64
+        let width: Int, height: Int, ppi: Int, hdr: Bool
+        let disks: [DiskSpec]
+        let media: String?
+        let mode: NetworkSpec.Mode, networkID: String?, bridge: String?, mac: String
+        let shares: [ShareSpec]
+        let audioOutput: Bool, audioInput: Bool, clipboard: Bool, rosetta: Bool
+        let nested: Bool, secureBoot: Bool, pointer: PointingDevice
+        let identity: Identity
+    }
+
+    var hardwareKey: HardwareKey {
+        HardwareKey(
             revision: Self.deviceDefaultsRevision, guest: guest, cpuCount: cpuCount,
             memoryBytes: memoryBytes, width: display.widthPixels, height: display.heightPixels,
             ppi: display.pixelsPerInch, hdr: display.hdr, disks: disks,
@@ -526,9 +539,24 @@ public struct MachineSpec: Codable, Sendable, Equatable, Identifiable {
             audioOutput: audioOutput, audioInput: audioInput, clipboard: clipboard,
             rosetta: rosetta, nested: nestedVirtualization, secureBoot: secureBoot,
             pointer: pointer, identity: identity)
+    }
+
+    /// Copy the fields that never reach the VZ configuration — name, notes, view settings,
+    /// `timeMachineExcluded` — leaving `hardwareKey` untouched. The one list of them.
+    public mutating func adoptViewFields(from other: MachineSpec) {
+        name = other.name
+        notes = other.notes
+        capturesSystemKeys = other.capturesSystemKeys
+        display.autoResize = other.display.autoResize
+        timeMachineExcluded = other.timeMachineExcluded
+    }
+
+    /// SHA-256 (hex) of `hardwareKey`'s sorted-keys JSON. Stored next to a saved state and in
+    /// each live checkpoint; a mismatch at resume means "cold boot", never "attempt the restore".
+    public var hardwareFingerprint: String {
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.sortedKeys]
-        let data = (try? encoder.encode(hw)) ?? Data()
+        let data = (try? encoder.encode(hardwareKey)) ?? Data()
         return SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
     }
 
@@ -536,7 +564,7 @@ public struct MachineSpec: Codable, Sendable, Equatable, Identifiable {
     /// identifier (S7: a clone must not share identity), fresh timestamps. The hardware model is kept — it
     /// comes from the restore image, not from the instance.
     public func duplicated(name: String) -> MachineSpec {
-        var copy = MachineSpec(
+        MachineSpec(
             name: name, guest: guest, cpuCount: cpuCount, memoryBytes: memoryBytes,
             display: display, disks: disks.map { DiskSpec(sizeBytes: $0.sizeBytes, bus: $0.bus) },
             installMedia: installMedia, network: NetworkSpec(
@@ -548,11 +576,27 @@ public struct MachineSpec: Codable, Sendable, Equatable, Identifiable {
             timeMachineExcluded: timeMachineExcluded,
             identity: Identity(hardwareModel: identity.hardwareModel,
                               machineIdentifier: Self.mintMachineIdentifier(for: guest)),
-            notes: notes, icon: icon, created: Date(),
+            notes: notes, created: Date(),
             // The copy carries the source's installed OS, so it counts as booted: a missing
             // disk later must fail loudly.
             firstBootedAt: firstBootedAt, installCompletedAt: installCompletedAt)
-        copy.version = Self.currentVersion
-        return copy
+    }
+}
+
+// MARK: - Secure Boot refusal
+
+extension MachineSpec {
+    /// A run shorter than this that printed nothing reads as a firmware refusal.
+    public static let secureBootBlockWindow: TimeInterval = 5
+
+    /// Whether a run that just ended looks like Secure Boot refused its loader: a Linux guest
+    /// with Secure Boot on, over within `secureBootBlockWindow` of starting, and not one byte
+    /// written to the console past where this run began (an unsigned loader is rejected before
+    /// it can print). Unknown start time, offset or console size: no claim.
+    public func secureBootLikelyBlocked(ranFor: TimeInterval?, consoleOffset: Int64?,
+                                        consoleSize: Int64?) -> Bool {
+        guard guest == .linux, secureBoot, let ranFor, let consoleOffset, let consoleSize
+        else { return false }
+        return ranFor >= 0 && ranFor < Self.secureBootBlockWindow && consoleSize <= consoleOffset
     }
 }

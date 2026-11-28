@@ -7,14 +7,14 @@ import Foundation
 // process, always parented to launchd (ppid 1), so the creating app can't be found from the
 // process tree; the OWNER comes from the files the process holds open.
 //
-// Cost model, measured: a full pid scan is 6–11 ms (~600 processes), an fd scan 0.07–0.19 ms
-// per process, an rusage read negligible. So: `discover` scans pids on an EVENT (the caller's
-// KVO on `NSWorkspace.shared.runningApplications`, pane appear) and fd-scans only processes it
-// hasn't seen; `usage` is the per-tick read; `watchExit` makes a VM's exit an event (§8).
+// Cost model: a per-pid scan was 6–11 ms (~600 processes), an fd scan 0.07–0.19 ms per
+// process, an rusage read negligible. So: `discover` reads the process table in one sysctl on
+// an EVENT (the caller's KVO on `NSWorkspace.shared.runningApplications`, pane appear), resolves
+// paths only for `p_comm` candidates and fd-scans only processes it hasn't classified yet; `usage` is the
+// per-tick read; `watchExit` makes a VM's exit an event (§8).
 //
 // Gotchas this file encodes:
-// - `ri_user_time`/`ri_system_time` are Mach absolute-time TICKS, not ns (125/3 on Apple
-//   silicon: reading them as ns understates CPU 41.7×). `cpuPercent` converts.
+// - CPU and wall are both Mach ticks: compare them only with each other.
 // - Memory is `ri_phys_footprint` (Activity Monitor's Memory column), never RSS.
 // - Pids are reused: a process is keyed by (pid, start time).
 // - Uptime comes from the wall-clock start time, not `ri_proc_start_abstime`, which stops
@@ -55,9 +55,9 @@ public struct VMOpenFile: Equatable, Sendable {
 }
 
 /// Who created a VM, judged by its open paths. Third-party layouts come from their docs and
-/// source (S4 §9); only the Velox ones were observed live.
+/// source (S4 §8); only the Velox ones were observed live.
 public enum VMOwner: Equatable, Hashable, Sendable {
-    /// Velox's Docker engine VM (root.img or a workspace `data.img`).
+    /// Velox's Docker engine VM (one of `VMOwnerContext.veloxEngineDisks`).
     case veloxEngine
     /// A Velox VM; `bundlePath` is its `.veloxvm` package, for matching a session.
     case veloxMachine(bundlePath: String)
@@ -81,7 +81,7 @@ public enum VMOwner: Equatable, Hashable, Sendable {
     /// localized string, so it may label an unknown owner but never decides one.
     public func label(creator: String? = nil) -> String {
         switch self {
-        case .veloxEngine: return "Docker Engine"
+        case .veloxEngine: return VMConfiguration.engineDisplayLabel
         case .veloxMachine: return "Velox"
         case .utm: return "UTM"
         case .tart: return "Tart"
@@ -103,21 +103,19 @@ public enum VMOwner: Equatable, Hashable, Sendable {
 public struct VMOwnerContext: Equatable, Sendable {
     /// The user's home, no trailing slash.
     public var home: String
-    /// Velox's root (`~/.velox`, or `VELOX_HOME`), no trailing slash.
-    public var veloxRoot: String
-    /// Every workspace `data.img` in `workspaces.json`, comparable form — relocated workspaces
-    /// live anywhere, so `veloxRoot` alone misses them.
+    /// The engine's disks, comparable form: `root.img`, the default `data.img` and every
+    /// workspace `data.img` in `workspaces.json` (relocated ones live anywhere). The one source
+    /// of engine paths — never composed here (§11).
     public var veloxEngineDisks: Set<String>
     /// `$TART_HOME`, default `~/.tart`.
     public var tartHome: String
     /// `$LIMA_HOME`, default `~/.lima`.
     public var limaHome: String
 
-    public init(home: String, veloxRoot: String, veloxEngineDisks: Set<String> = [],
+    public init(home: String, veloxEngineDisks: Set<String> = [],
                 tartHome: String? = nil, limaHome: String? = nil) {
         let h = VMOwnerContext.trim(home)
         self.home = h
-        self.veloxRoot = VMOwnerContext.trim(veloxRoot)
         self.veloxEngineDisks = veloxEngineDisks
         self.tartHome = VMOwnerContext.trim(tartHome ?? "\(h)/.tart")
         self.limaHome = VMOwnerContext.trim(limaHome ?? "\(h)/.lima")
@@ -125,7 +123,7 @@ public struct VMOwnerContext: Equatable, Sendable {
 
     /// Reads the environment and the workspace manifest. Not free (a manifest read), so call it
     /// once per discovery, not per tick. A missing or corrupt manifest just means no relocated
-    /// disks are known — classification of `~/.velox` disks still works.
+    /// disks are known — the `~/.velox` disks are still listed.
     public static func current() -> VMOwnerContext {
         let env = ProcessInfo.processInfo.environment
         var disks: Set<String> = [Paths.comparablePath(Paths.rootDisk),
@@ -135,7 +133,6 @@ public struct VMOwnerContext: Equatable, Sendable {
         }
         func nonEmpty(_ k: String) -> String? { env[k].flatMap { $0.isEmpty ? nil : $0 } }
         return VMOwnerContext(home: Paths.home.path,
-                              veloxRoot: Paths.comparablePath(Paths.root),
                               veloxEngineDisks: disks,
                               tartHome: nonEmpty("TART_HOME"),
                               limaHome: nonEmpty("LIMA_HOME"))
@@ -149,23 +146,21 @@ public struct VMOwnerContext: Equatable, Sendable {
 /// One discovered VZ VM process.
 public struct VMProcess: Equatable, Sendable {
     public var key: VMProcessKey
-    public var uid: uid_t
     /// Owned by another user: listed, but libproc refuses its files and usage (EPERM).
     public var isOtherUser: Bool
-    public var files: [VMOpenFile]
+    public let files: [VMOpenFile]
+    /// Writable regular files: the VM's disks (plus NVRAM / console log, which also live here).
+    public let writableFiles: [String]
     public var owner: VMOwner
 
     public var pid: pid_t { key.pid }
     public var startedAt: Date { key.startedAt }
-    /// Writable regular files: the VM's disks (plus NVRAM / console log, which also live here).
-    public var writableFiles: [String] { files.filter { $0.writable && !$0.isDirectory }.map(\.path) }
 
-    public init(key: VMProcessKey, uid: uid_t, isOtherUser: Bool,
-                files: [VMOpenFile], owner: VMOwner) {
+    public init(key: VMProcessKey, isOtherUser: Bool, files: [VMOpenFile], owner: VMOwner) {
         self.key = key
-        self.uid = uid
         self.isOtherUser = isOtherUser
         self.files = files
+        self.writableFiles = files.filter { $0.writable && !$0.isDirectory }.map(\.path)
         self.owner = owner
     }
 }
@@ -186,30 +181,9 @@ public struct VMProcessUsage: Equatable, Sendable {
     }
 }
 
-/// Mach ticks → ns is `ticks * numer / denom` (125/3 on Apple silicon: 24 MHz).
-public struct MachTimebase: Equatable, Sendable {
-    public var numer: UInt32
-    public var denom: UInt32
-
-    public init(numer: UInt32, denom: UInt32) {
-        self.numer = numer
-        self.denom = denom
-    }
-
-    public static let host: MachTimebase = {
-        var t = mach_timebase_info_data_t()
-        mach_timebase_info(&t)
-        return MachTimebase(numer: t.numer, denom: max(t.denom, 1))
-    }()
-
-    public func nanoseconds(_ ticks: UInt64) -> Double {
-        Double(ticks) * Double(numer) / Double(denom)
-    }
-}
-
 public enum VMProcessProbe {
     /// Path suffix of the VZ VM XPC service — survives a framework or cryptex relocation.
-    /// Never match on `pbi_comm` (truncated to 15 chars).
+    /// The authoritative check: `p_comm` is truncated to 16 chars, so it only prefilters.
     public static let serviceSuffix =
         "/com.apple.Virtualization.VirtualMachine.xpc/Contents/MacOS/com.apple.Virtualization.VirtualMachine"
     /// The service's bundle id, as `NSRunningApplication.bundleIdentifier` reports it — the
@@ -220,45 +194,69 @@ public enum VMProcessProbe {
 
     public static func isVZService(path: String) -> Bool { path.hasSuffix(serviceSuffix) }
 
-    /// Every VZ VM process on this Mac, sorted by pid. Processes already in `previous` (same
-    /// key) keep their files and owner — the fd scan runs once per process, not per discovery.
+    /// Every VZ VM process on this Mac, sorted by pid. A process already in `previous` (same
+    /// key) keeps its files and owner once they are definitive — a known owner, or another
+    /// user's — so the fd scan runs again only while a process is still `.unknown`.
     public static func discover(previous: [VMProcessKey: VMProcess] = [:],
                                 context: VMOwnerContext = .current()) -> [VMProcess] {
         let me = getuid()
         var out: [VMProcess] = []
-        for pid in allPids() {
-            guard let path = executablePath(pid), isVZService(path: path),
-                  let (key, uid) = identity(pid) else { continue }
-            if let known = previous[key] { out.append(known); continue }
-            let other = uid != me
+        var pathBuf = [UInt8](repeating: 0, count: Int(4 * MAXPATHLEN))
+        for info in processTable() {
+            let pid = info.kp_proc.p_pid
+            guard pid > 0, commHasServicePrefix(info), let path = executablePath(pid, into: &pathBuf),
+                  isVZService(path: path) else { continue }
+            let start = info.kp_proc.p_starttime
+            let key = VMProcessKey(pid: pid, startSeconds: Int(start.tv_sec),
+                                   startMicros: Int(start.tv_usec))
+            if let known = previous[key], known.owner != .unknown || known.isOtherUser {
+                out.append(known); continue
+            }
+            let other = info.kp_eproc.e_ucred.cr_uid != me
             let files = other ? [] : (openFiles(pid) ?? [])
-            out.append(VMProcess(key: key, uid: uid, isOtherUser: other, files: files,
+            out.append(VMProcess(key: key, isOtherUser: other, files: files,
                                  owner: classify(files: files, context: context)))
         }
         return out.sorted { $0.pid < $1.pid }
     }
 
-    static func allPids() -> [pid_t] {
-        var cap = 4096
-        while true {
-            var buf = [pid_t](repeating: 0, count: cap)
-            let n = buf.withUnsafeMutableBytes { proc_listallpids($0.baseAddress, Int32($0.count)) }
-            if n < 0 { return [] }
-            if Int(n) < cap { return buf.prefix(Int(n)).filter { $0 > 0 } }
-            cap *= 2
-        }
+    /// The `p_comm` every VZ service carries, truncated ("com.apple.Virtua…").
+    static let commPrefix: [UInt8] = Array("com.apple.Virt".utf8)
+
+    static func commHasServicePrefix(_ info: kinfo_proc) -> Bool {
+        withUnsafeBytes(of: info.kp_proc.p_comm) { $0.starts(with: commPrefix) }
     }
 
-    static func executablePath(_ pid: pid_t) -> String? {
-        var buf = [UInt8](repeating: 0, count: Int(4 * MAXPATHLEN))
+    /// Every process in one `KERN_PROC_ALL` sysctl — pid, start time, uid and `p_comm` together,
+    /// including other users' processes. Retries if the table grew between sizing and reading.
+    static func processTable() -> [kinfo_proc] {
+        var mib: [Int32] = [CTL_KERN, KERN_PROC, KERN_PROC_ALL]
+        let stride = MemoryLayout<kinfo_proc>.stride
+        for _ in 0..<4 {
+            var size = 0
+            guard sysctl(&mib, 3, nil, &size, nil, 0) == 0, size > 0 else { return [] }
+            // Headroom for processes spawned between the two calls.
+            var table = [kinfo_proc](repeating: kinfo_proc(), count: size / stride + 32)
+            size = table.count * stride
+            let rc = table.withUnsafeMutableBytes { sysctl(&mib, 3, $0.baseAddress, &size, nil, 0) }
+            if rc == 0 {
+                table.removeLast(table.count - size / stride)
+                return table
+            }
+            if errno != ENOMEM { return [] }
+        }
+        return []
+    }
+
+    static func executablePath(_ pid: pid_t, into buf: inout [UInt8]) -> String? {
         let n = proc_pidpath(pid, &buf, UInt32(buf.count))
         guard n > 0 else { return nil }
         return String(decoding: buf.prefix(Int(n)), as: UTF8.self)
     }
 
-    /// (pid, start time) and uid via `KERN_PROC_PID`, which — unlike `PROC_PIDTBSDINFO` —
-    /// also answers for another user's process, so their rows get a stable key too. Same
-    /// start value as `pbi_start_tvsec/usec`. nil once the pid is gone.
+    /// One pid's (pid, start time) and uid via `KERN_PROC_PID` — the same fields `discover` reads
+    /// from the whole table, so the keys agree. Answers for another user's process too. nil once
+    /// the pid is gone.
     public static func identity(_ pid: pid_t) -> (VMProcessKey, uid_t)? {
         var info = kinfo_proc()
         var size = MemoryLayout<kinfo_proc>.stride
@@ -318,11 +316,7 @@ public enum VMProcessProbe {
         if let r = p.range(of: ".veloxvm/") {
             return .veloxMachine(bundlePath: String(p[..<r.lowerBound]) + ".veloxvm")
         }
-        let v = c.veloxRoot
-        if c.veloxEngineDisks.contains(p) || p == "\(v)/root.img" || p == "\(v)/data.img"
-            || (p.hasPrefix("\(v)/workspaces/") && p.hasSuffix("/data.img")) {
-            return .veloxEngine
-        }
+        if c.veloxEngineDisks.contains(p) { return .veloxEngine }
         if p.contains(".utm/") || p.contains("/Containers/com.utmapp.UTM/") { return .utm }
         if p.hasPrefix("\(c.tartHome)/") { return .tart }
         if p.contains(".vbvm/") { return .virtualBuddy }
@@ -353,14 +347,11 @@ public enum VMProcessProbe {
                               sampledAt: mach_absolute_time())
     }
 
-    /// CPU % between two readings; 100 = one full core. Both CPU and wall deltas are Mach
-    /// ticks, so the timebase cancels in principle — it is applied explicitly anyway so the
-    /// unit stays documented and testable. A counter that went backwards (pid reuse) reads 0.
-    public static func cpuPercent(from a: VMProcessUsage, to b: VMProcessUsage,
-                                  timebase: MachTimebase = .host) -> Double {
+    /// CPU % between two readings; 100 = one full core. Both deltas are Mach ticks, so no
+    /// timebase is needed. A counter that went backwards (pid reuse) reads 0.
+    public static func cpuPercent(from a: VMProcessUsage, to b: VMProcessUsage) -> Double {
         guard b.sampledAt > a.sampledAt, b.cpuTicks >= a.cpuTicks else { return 0 }
-        let wall = timebase.nanoseconds(b.sampledAt - a.sampledAt)
-        return wall > 0 ? timebase.nanoseconds(b.cpuTicks - a.cpuTicks) / wall * 100 : 0
+        return Double(b.cpuTicks - a.cpuTicks) / Double(b.sampledAt - a.sampledAt) * 100
     }
 
     // MARK: Exit

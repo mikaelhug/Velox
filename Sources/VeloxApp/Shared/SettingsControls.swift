@@ -17,22 +17,17 @@ struct IntSlider: View {
                                                          Int(($0 / Double(step)).rounded()) * step)) }),
                 in: Double(range.lowerBound)...Double(range.upperBound),
                 step: Double(step))
-            Text("\(value) \(unit)")
+            Text(verbatim: "\(value) \(unit)")
                 .monospacedDigit().frame(width: 92, alignment: .trailing)
         }
     }
+
+    /// The disk-size step: coarse on a big volume, so a drag isn't 1 GB at a time.
+    static func diskStep(upper: Int) -> Int { upper > 512 ? 64 : 8 }
 }
 
-/// "Changes apply after restart" banner with a Restart Engine button.
-struct RestartBanner: View {
-    @Environment(EngineController.self) private var engine
-    var body: some View {
-        HStack {
-            Image(systemName: "exclamationmark.triangle.fill").foregroundStyle(.orange)
-            Text("Changes apply after the engine restarts.")
-            Spacer()
-            Button("Restart Engine") { Task { await engine.restart() } }
-                .disabled(engine.state.isBusy)
-        }
-    }
+/// Hints shared by the app and VM settings.
+enum SettingsHint {
+    static let nestedVirtualizationUnsupported = "Requires Apple M3 or later."
 }
+

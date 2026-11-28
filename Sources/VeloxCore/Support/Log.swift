@@ -111,4 +111,15 @@ public enum VeloxError: Error, CustomStringConvertible, LocalizedError {
     }
 
     public var errorDescription: String? { description }
+
+    /// A short GUI headline for the manifest and missing-disk errors, nil for the rest
+    /// (`description` is the CLI's long form, and goes to the log).
+    public var headline: String? {
+        switch self {
+        case .machineManifestUnreadable: "VM list can't be read."
+        case .machineNetworkManifestUnreadable: "Network list can't be read."
+        case .machineDiskMissing: "Disk not found."
+        default: nil
+        }
+    }
 }

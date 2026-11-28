@@ -9,10 +9,8 @@ import Foundation
 ///   nothing because the gate had already gone idle).
 /// - `onIdle` runs when the grace elapses with no retain in between, and on `reset()`.
 ///
-/// Extracted verbatim from `StatsStore` (same counting, same 1.5 s default, same
-/// cancel-on-retain), so its behaviour there is unchanged. Lives in VeloxCore (Foundation
-/// only) so `velox-selftest` pins it; the SwiftUI side (`Retainable`, `View.retaining`) stays
-/// in the app.
+/// Foundation-only so `velox-selftest` pins it; the SwiftUI side (`Retainable`,
+/// `View.retaining`) lives in the app.
 @MainActor
 public final class RetainGate {
     private let grace: Duration

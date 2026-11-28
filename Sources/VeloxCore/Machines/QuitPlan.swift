@@ -30,9 +30,9 @@ public enum QuitPlan {
 
         public var label: String {
             switch self {
-            case .keepRunning: return "Keep running"
+            case .keepRunning: return "Keep Running"
             case .suspend: return "Suspend"
-            case .shutDown: return "Shut down"
+            case .shutDown: return "Shut Down"
             }
         }
 
@@ -62,12 +62,12 @@ public enum QuitPlan {
 
     /// What happens when a guest ignores the shutdown request past its deadline.
     public enum OnTimeout: String, Sendable, Equatable {
-        /// Stop without asking. `decide` never chooses it (plan change 10); kept for an
+        /// Stop without asking. `decide` never chooses it (§14: never a silent force stop); kept for an
         /// executor's own explicit, already-visible Force Stop.
         case forceStop
         /// Ask before `stop()`. Every guest at quit: `requestStop()` shows a macOS guest's own
         /// dialog and may never shut down (S7), and many Linux guests ignore it (S1) — never
-        /// force-stop one silently (plan change 10, CLAUDE.md §14). This holds for the quit
+        /// force-stop one silently (CLAUDE.md §14). This holds for the quit
         /// watchdog too: when it fires on an unsettled `askUser` VM, the executor asks rather
         /// than stops. A system quit is no exception: the app may still show an alert while it
         /// holds the logout with `.terminateLater`; if the user doesn't answer, loginwindow
@@ -79,6 +79,15 @@ public enum QuitPlan {
         /// Save state; on failure fall back to `shutDown`.
         case suspend
         case shutDown(deadline: TimeInterval, onTimeout: OnTimeout)
+
+        /// May end in the Force Stop prompt: a suspend that fails into a shutdown, or a
+        /// shutdown that can time out into one.
+        public var mayAskUser: Bool {
+            switch self {
+            case .suspend: return true
+            case .shutDown(let deadline, let onTimeout): return deadline > 0 && onTimeout == .askUser
+            }
+        }
     }
 
     public struct Settle: Sendable, Equatable {
@@ -142,7 +151,7 @@ public enum QuitPlan {
             let action: Action
             switch vm.guest {
             case .macOS:
-                // S7 / plan change 10: suspend if supported, otherwise `requestStop` with a
+                // S7: suspend if supported, otherwise `requestStop` with a
                 // timeout, then ask. `requestStop` never shut a logged-in macOS guest down (S7),
                 // so it is only chosen when the user picked Shut down, or nothing else exists.
                 if policy != .shutDown && vm.canSuspend {
@@ -151,7 +160,7 @@ public enum QuitPlan {
                     action = .shutDown(deadline: shutdownDeadline(for: .macOS), onTimeout: .askUser)
                 }
             case .linux:
-                // Plan change 10: never force-stop silently — a Linux guest that ignores
+                // §14: never force-stop silently — a Linux guest that ignores
                 // `requestStop` (S1 found many do) is asked about, like a macOS one.
                 action = linuxSuspends && vm.canSuspend
                     ? .suspend

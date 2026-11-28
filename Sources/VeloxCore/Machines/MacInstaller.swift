@@ -77,13 +77,12 @@ public enum MacInstaller {
     /// The newest macOS this Mac supports, from Apple's catalog (a lookup — downloads nothing).
     public static func fetchLatestSupported() async throws -> RestoreImage {
         do {
-            let image = try await withCheckedThrowingContinuation {
+            return try await withCheckedThrowingContinuation {
                 (c: CheckedContinuation<RestoreImage, Error>) in
                 VZMacOSRestoreImage.fetchLatestSupported { result in
                     c.resume(with: result.map(RestoreImage.init))
                 }
             }
-            return image
         } catch {
             throw VeloxError.machine("Can't reach Apple's catalog: \(error.localizedDescription)")
         }
@@ -116,22 +115,32 @@ public enum MacInstaller {
         return clean.isEmpty || clean.hasPrefix(".") ? "restore" : clean
     }
 
+    /// The progress note while another flow downloads the same build.
+    public static let waitingNote = "Waiting for download…"
+
     /// The local IPSW for `image`: itself when it's already a file, the cache entry when one
     /// is complete, otherwise a resumable download into the cache (`Downloader` — the one
     /// download path, §10; cancelling the task keeps the partial file for next time).
-    /// `progress` is 0…1, or nil while the size is unknown. The result is re-read with
+    /// `progress` gets bytes written and the total (when known), or `waitingNote` while another
+    /// flow downloads the same build — this one waits and takes its file. The result is re-read with
     /// `load(ipsw:)` so a corrupt download fails here, not 5 minutes into the installer.
     public static func cachedRestoreImage(_ image: RestoreImage,
-                                          progress: (@Sendable (Double?) -> Void)? = nil)
+                                          progress: @escaping @Sendable (Downloader.DownloadProgress) -> Void)
         async throws -> URL {
         if image.url.isFileURL { return image.url }
         let dest = cacheURL(for: image)
         prepareCacheDirectory(Paths.ipswCache)
-        if !FileManager.default.fileExists(atPath: dest.path) {
+        while !FileManager.default.fileExists(atPath: dest.path) {
             // `reuseExisting`: re-checked under the download lock — a concurrent flow may have
             // finished this build while we looked.
-            try await Downloader.download(from: image.url, to: dest, idleTimeout: 120,
-                                          reuseExisting: true, progress: progress)
+            do {
+                try await Downloader.download(from: image.url, to: dest, idleTimeout: 120,
+                                              reuseExisting: true, progress: progress)
+            } catch let failure as Downloader.Failure where failure.isBusy {
+                // Another flow is fetching this build: wait for it, then take its file.
+                progress(Downloader.DownloadProgress(written: 0, total: nil, note: waitingNote))
+                try await Downloader.waitUntilUnlocked(dest)
+            }
         }
         // Mark `dest` in use while it is verified and the rest evicted (nil: another flow
         // already holds it, which protects it just as well).
@@ -163,32 +172,24 @@ public enum MacInstaller {
     @discardableResult
     public static func clearCache() -> Int64 { evictCache(in: Paths.ipswCache, keeping: nil) }
 
-    /// Create `dir` if needed and keep it out of Time Machine (sticky on the folder, like
-    /// `MachineBundle.setTimeMachineExcluded`): it only holds re-downloadable images.
+    /// Create `dir` if needed and keep it out of Time Machine: it only holds re-downloadable
+    /// images.
     package static func prepareCacheDirectory(_ dir: URL) {
         try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
-        var u = dir
-        var values = URLResourceValues()
-        values.isExcludedFromBackup = true
-        try? u.setResourceValues(values)
+        Storage.setExcludedFromBackup(dir, true)
     }
 
     /// The download destination (`<build>.ipsw`) a cache file belongs to: the image itself,
     /// its `.partial`, or its `.partial.validator`. Nil for anything else — lock files are
     /// never unlinked (that races their next holder), and unknown files aren't ours.
     package static func cacheOwner(of file: URL) -> URL? {
-        let name = file.lastPathComponent
-        let dir = file.deletingLastPathComponent()
-        for suffix in [".ipsw.partial.validator", ".ipsw.partial", ".ipsw"] where name.hasSuffix(suffix) {
-            let base = name.dropLast(suffix.count)
-            guard !base.isEmpty else { return nil }
-            return dir.appendingPathComponent(base + ".ipsw")
-        }
-        return nil
+        guard let owner = Downloader.owner(of: file) else { return nil }
+        let name = owner.lastPathComponent
+        return name.hasSuffix(".ipsw") && name.count > 5 ? owner : nil
     }
 
     package static func cacheBytes(in dir: URL) -> Int64 {
-        cacheFiles(in: dir).reduce(0) { $0 + allocatedBytes($1) }
+        cacheFiles(in: dir).reduce(0) { $0 + Storage.allocatedBytes($1) }
     }
 
     /// Delete every cache entry in `dir` except `keeping`'s, each only while holding its
@@ -208,7 +209,7 @@ public enum MacInstaller {
         for (_, group) in groups {
             guard let lock = Downloader.tryLock(for: group.owner) else { continue }
             for file in group.files {
-                let size = allocatedBytes(file)
+                let size = Storage.allocatedBytes(file)
                 if (try? FileManager.default.removeItem(at: file)) != nil { freed += size }
             }
             lock.release()
@@ -221,11 +222,6 @@ public enum MacInstaller {
     private static func cacheFiles(in dir: URL) -> [URL] {
         let names = (try? FileManager.default.contentsOfDirectory(atPath: dir.path)) ?? []
         return names.map { dir.appendingPathComponent($0) }.filter { cacheOwner(of: $0) != nil }
-    }
-
-    private static func allocatedBytes(_ url: URL) -> Int64 {
-        let values = try? url.resourceValues(forKeys: [.totalFileAllocatedSizeKey])
-        return Int64(values?.totalFileAllocatedSize ?? 0)
     }
 
     // MARK: - Bundle identity
@@ -251,11 +247,7 @@ public enum MacInstaller {
     public static func prepare(bundle: MachineBundle, image: RestoreImage,
                                holding runLock: InstanceLock) throws -> MachineSpec {
         _ = runLock
-        return try writeIdentity(bundle: bundle, image: image)
-    }
-
-    private static func writeIdentity(bundle: MachineBundle, image: RestoreImage) throws -> MachineSpec {
-        try bundle.updateSpec { spec in
+        return try bundle.updateSpec { spec in
             guard spec.guest == .macOS else { throw VeloxError.machine("Not a macOS VM.") }
             guard spec.firstBootedAt == nil else { throw VeloxError.machine("Already installed.") }
             guard let modelData = image.hardwareModel,
@@ -266,7 +258,8 @@ public enum MacInstaller {
                 throw VeloxError.machine("Needs at least \(image.minimumCPUCount) CPUs.")
             }
             if spec.memoryBytes < image.minimumMemoryBytes {
-                throw VeloxError.machine("Needs at least \(image.minimumMemoryBytes >> 30) GB memory.")
+                let gb = (image.minimumMemoryBytes + (1 << 30) - 1) >> 30
+                throw VeloxError.machine("Needs at least \(gb) GB memory.")
             }
             do {
                 // Overwrite allowed: the VM never booted, so any old aux file is from a failed
@@ -274,7 +267,8 @@ public enum MacInstaller {
                 _ = try VZMacAuxiliaryStorage(creatingStorageAt: bundle.auxiliaryStorageURL,
                                               hardwareModel: model, options: [.allowOverwrite])
             } catch {
-                throw VeloxError.machine("Can't create auxiliary storage: \(error.localizedDescription)")
+                Log.warn("VM \(spec.id): couldn't create auxiliary storage: \(error.localizedDescription)")
+                throw VeloxError.machine("Couldn't prepare the VM.")
             }
             spec.identity.hardwareModel = model.dataRepresentation
             // A (re)install starts: whatever an earlier one left is about to be overwritten.
@@ -301,8 +295,6 @@ public enum MacInstaller {
                                manager: VMManager,
                                progress: @escaping @Sendable (Double) -> Void) async throws
         -> MachineSpec {
-        // Built here and handed off once, never touched again on this side; VMManager forms
-        // every queue-side closure itself (S7).
         // A cancel that already landed must not start the install: `cancelInstall` only
         // reaches an installer that exists, and there is none yet.
         try Task.checkCancellation()
@@ -312,6 +304,8 @@ public enum MacInstaller {
         let inUse = ipsw.deletingLastPathComponent().standardizedFileURL.path
             == Paths.ipswCache.standardizedFileURL.path ? Downloader.tryLock(for: ipsw) : nil
         defer { inUse?.release() }
+        // Built here and handed off once, never touched again on this side; VMManager forms
+        // every queue-side closure itself (S7).
         nonisolated(unsafe) let handoff = try MachineConfigurationBuilder.build(
             spec: spec, bundle: bundle, purpose: .boot)
         do {
@@ -337,9 +331,8 @@ public enum MacInstaller {
     /// the selftest can exercise the marker without a VM.
     @discardableResult
     public static func markInstallCompleted(bundle: MachineBundle, at now: Date = Date()) throws -> MachineSpec {
-        let stamp = Date(timeIntervalSince1970: now.timeIntervalSince1970.rounded(.down))
         do {
-            return try bundle.updateSpec { $0.installCompletedAt = stamp }
+            return try bundle.updateSpec { $0.installCompletedAt = now.wholeSeconds }
         } catch {
             throw VeloxError.machine("Installed, but can't save config: \(message(for: error))")
         }
@@ -415,6 +408,8 @@ public enum MacInstaller {
 
     // MARK: - Errors
 
+    public static let canceledMessage = "Install canceled."
+
     /// A short user-facing message (§13) for an install or start failure of a macOS VM.
     /// Code 6 arrives from `start()` (never from `validate()`, S7) when the system-wide macOS
     /// guest limit is reached.
@@ -424,7 +419,7 @@ public enum MacInstaller {
         guard ns.domain == VZErrorDomain else { return error.localizedDescription }
         switch ns.code {
         case VZError.Code.virtualMachineLimitExceeded.rawValue: return "Two macOS VMs already running."
-        case VZError.Code.operationCancelled.rawValue: return "Install cancelled."
+        case VZError.Code.operationCancelled.rawValue: return canceledMessage
         case VZError.Code.outOfDiskSpace.rawValue: return "Not enough disk space."
         case VZError.Code.installationRequiresUpdate.rawValue: return "Update macOS on this Mac first."
         case VZError.Code.invalidRestoreImage.rawValue, VZError.Code.restoreImageLoadFailed.rawValue:

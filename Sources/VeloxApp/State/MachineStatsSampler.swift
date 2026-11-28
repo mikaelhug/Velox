@@ -26,12 +26,14 @@ final class MachineStatsSampler: Retainable {
         var cpuPercent: Double
         /// `ri_phys_footprint` — what Activity Monitor's Memory column shows (S4).
         var memoryBytes: UInt64
-        var cpuHistory: [Double]
-        var memoryHistory: [Double]
     }
 
     /// Every VZ VM process, sorted by pid. Includes other users' (no stats: EPERM).
     private(set) var processes: [VMProcess] = []
+    /// `processes` by key, for per-cell lookups.
+    private var processIndex: [VMProcessKey: VMProcess] = [:]
+    /// Other apps' VMs as rows, rebuilt only when processes, names or the context change.
+    private var foreignRows: [VMProcessKey: ForeignMachine] = [:]
     /// Latest sample per process. Published at most once per tick.
     private(set) var usage: [VMProcessKey: Usage] = [:]
     /// `NSRunningApplication.localizedName` per other app's VM — "Virtual Machine Service for
@@ -39,16 +41,15 @@ final class MachineStatsSampler: Retainable {
     /// KVO insertion it is still the bare bundle id, so an unresolved name is re-read on each
     /// discovery (at most `nameAttemptCap` times) and on KVO of that app's `localizedName`;
     /// until then the row keeps its path name.
-    private(set) var serviceNames: [VMProcessKey: String] = [:]
+    @ObservationIgnored private var serviceNames: [VMProcessKey: String] = [:]
     /// The owner context the last discovery classified with. Row naming reads its `tartHome`
     /// so it can never disagree with classification about where Tart VMs live (§10). Nil
     /// before the first discovery — when there are no rows to name either.
-    @ObservationIgnored private(set) var ownerContext: VMOwnerContext?
+    @ObservationIgnored private var ownerContext: VMOwnerContext?
 
     /// The controller's hook: re-match sessions and rows after the set changed.
-    @ObservationIgnored var onProcessesChanged: (@MainActor ([VMProcess]) -> Void)?
+    @ObservationIgnored var onProcessesChanged: (@MainActor () -> Void)?
 
-    private let historyCap = 60
     @ObservationIgnored private var gate: RetainGate!
     @ObservationIgnored private var tick: Task<Void, Never>?
     @ObservationIgnored private var raw: [VMProcessKey: VMProcessUsage] = [:]
@@ -62,6 +63,8 @@ final class MachineStatsSampler: Retainable {
     @ObservationIgnored private var discovering = false
     /// `Paths.comparablePath` of each Velox VM process's bundle, from the last discovery.
     @ObservationIgnored private var bundlePaths: [VMProcessKey: String] = [:]
+    /// `bundlePaths` reversed (first process by pid wins), for `process(forBundlePath:)`.
+    @ObservationIgnored private var bundleKeys: [String: VMProcessKey] = [:]
     @ObservationIgnored private var rediscover = false
     @ObservationIgnored private let exitQueue = DispatchQueue(label: "dev.velox.vm.exits")
 
@@ -74,11 +77,55 @@ final class MachineStatsSampler: Retainable {
 
     var isActive: Bool { gate.isActive }
 
-    func retain() { gate.retain() }
-    func release() { gate.release() }
+    /// What a retain wants measured: every VM, or only Velox's own (the menu bar's VMs tab).
+    enum Scope { case all, veloxMachines }
 
-    /// Foreign (non-Velox) VMs are listed: keep the appearance trigger armed for them.
-    private var hasForeign: Bool { processes.contains { !$0.owner.isVelox } }
+    /// Retains of `.all`. While none is held, other apps' VMs are neither sampled nor named.
+    @ObservationIgnored private var allRetains = 0
+    private var scope: Scope { allRetains > 0 ? .all : .veloxMachines }
+
+    func retain() { retain(scope: .all) }
+    func release() { release(scope: .all) }
+
+    func retain(scope: Scope) {
+        if scope == .all {
+            allRetains += 1
+            // Widened while already active: name the foreign VMs the narrow scope skipped.
+            if allRetains == 1, gate.isActive {
+                resolveServiceNames(in: processes)
+                rebuildForeignRows()
+                updateTick()
+            }
+        }
+        gate.retain()
+    }
+
+    func release(scope: Scope) {
+        if scope == .all { allRetains -= 1 }
+        gate.release()
+        if scope == .all, allRetains == 0, gate.isActive { updateTick() }
+    }
+
+    /// A `Retainable` handle for `View.retaining` that retains with `scope`.
+    func retainer(_ scope: Scope) -> ScopedRetain {
+        if let existing = retainers[scope] { return existing }
+        let made = ScopedRetain(self, scope)
+        retainers[scope] = made
+        return made
+    }
+    @ObservationIgnored private var retainers: [Scope: ScopedRetain] = [:]
+
+    /// One sampler retain with a scope (stable per scope, so a view's keep-alive keeps its id).
+    final class ScopedRetain: Retainable {
+        private weak var sampler: MachineStatsSampler?
+        private let scope: Scope
+        fileprivate init(_ sampler: MachineStatsSampler, _ scope: Scope) {
+            self.sampler = sampler
+            self.scope = scope
+        }
+        func retain() { sampler?.retain(scope: scope) }
+        func release() { sampler?.release(scope: scope) }
+    }
 
     // MARK: - Activity
 
@@ -90,7 +137,7 @@ final class MachineStatsSampler: Retainable {
 
     private func becameIdle() {
         updateTick()
-        if !hasForeign { disarmAppearanceTrigger() }
+        disarmAppearanceTrigger()
         if let activationObserver { NotificationCenter.default.removeObserver(activationObserver) }
         activationObserver = nil
     }
@@ -135,23 +182,26 @@ final class MachineStatsSampler: Retainable {
         discovering = true
         let previous = Dictionary(processes.map { ($0.key, $0) }, uniquingKeysWith: { a, _ in a })
         Task { [weak self] in
-            let (found, context, paths) = await Task.detached(priority: .utility) {
+            let (found, context, paths, keys) = await Task.detached(priority: .utility) {
                 let context = VMOwnerContext.current()
                 let found = VMProcessProbe.discover(previous: previous, context: context)
                 // Resolved here, off main, once per discovery: `process(forBundlePath:)` is a
                 // string compare called from view bodies.
-                var paths: [VMProcessKey: String] = [:]
+                var paths: [VMProcessKey: String] = [:], keys: [String: VMProcessKey] = [:]
                 for process in found {
                     if case .veloxMachine(let p) = process.owner {
-                        paths[process.key] = Paths.comparablePath(URL(fileURLWithPath: p, isDirectory: true))
+                        let path = Paths.comparablePath(URL(fileURLWithPath: p, isDirectory: true))
+                        paths[process.key] = path
+                        if keys[path] == nil { keys[path] = process.key }
                     }
                 }
-                return (found, context, paths)
+                return (found, context, paths, keys)
             }.value
             guard let self else { return }
             self.discovering = false
             self.ownerContext = context
             self.bundlePaths = paths
+            self.bundleKeys = keys
             self.adopt(found)
             if self.rediscover { self.rediscover = false; self.discover() }
         }
@@ -167,14 +217,16 @@ final class MachineStatsSampler: Retainable {
             exitWatches[process.key] = Self.watchExit(process.key, queue: exitQueue, sampler: self)
         }
         raw = raw.filter { keys.contains($0.key) }
-        usage = usage.filter { keys.contains($0.key) }
-        resolveServiceNames(in: found)
-        if found != processes {
+        let kept = usage.filter { keys.contains($0.key) }
+        if kept.count != usage.count { usage = kept }
+        if scope == .all { resolveServiceNames(in: found) }
+        let changed = found != processes
+        if changed {
             processes = found
-            onProcessesChanged?(found)
+            processIndex = Dictionary(found.map { ($0.key, $0) }, uniquingKeysWith: { a, _ in a })
         }
-        if hasForeign { if appsObservation == nil { appsObservation = Self.observeAppearances(self) } }
-        else if !isActive { disarmAppearanceTrigger() }
+        rebuildForeignRows()
+        if changed { onProcessesChanged?() }
         updateTick()
     }
 
@@ -189,7 +241,9 @@ final class MachineStatsSampler: Retainable {
 
     private func exited(_ key: VMProcessKey) {
         exitWatches[key] = nil
-        bundlePaths[key] = nil
+        if let path = bundlePaths.removeValue(forKey: key), bundleKeys[path] == key {
+            bundleKeys[path] = bundlePaths.filter { $0.value == path }.map(\.key).min { $0.pid < $1.pid }
+        }
         raw[key] = nil
         usage[key] = nil
         serviceNames[key] = nil
@@ -198,8 +252,9 @@ final class MachineStatsSampler: Retainable {
         let remaining = processes.filter { $0.key != key }
         guard remaining.count != processes.count else { return }
         processes = remaining
-        onProcessesChanged?(remaining)
-        if !hasForeign && !isActive { disarmAppearanceTrigger() }
+        processIndex[key] = nil
+        rebuildForeignRows()
+        onProcessesChanged?()
         updateTick()
     }
 
@@ -207,12 +262,13 @@ final class MachineStatsSampler: Retainable {
 
     /// Run the ~1 Hz sample exactly while retained with something to measure.
     private func updateTick() {
-        let wanted = isActive && processes.contains { !$0.isOtherUser }
+        let all = scope == .all
+        let wanted = isActive && processes.contains { !$0.isOtherUser && (all || $0.owner.isVeloxMachine) }
         if wanted, tick == nil {
             sample()
             tick = Task { [weak self] in
                 while !Task.isCancelled {
-                    try? await Task.sleep(for: .seconds(1))
+                    try? await Task.sleep(for: .seconds(1), tolerance: .milliseconds(250))
                     guard !Task.isCancelled else { return }
                     self?.sample()
                 }
@@ -221,27 +277,19 @@ final class MachineStatsSampler: Retainable {
             running.cancel()
             tick = nil
             raw.removeAll()
+            if !usage.isEmpty { usage.removeAll() }
         }
     }
 
     private func sample() {
-        var next = usage
-        for process in processes where !process.isOtherUser {
+        let all = scope == .all
+        var next = all ? usage : usage.filter { processIndex[$0.key]?.owner.isVeloxMachine == true }
+        for process in processes where !process.isOtherUser && (all || process.owner.isVeloxMachine) {
             guard let now = VMProcessProbe.usage(process.pid) else { continue }
             let cpu = raw[process.key].map { VMProcessProbe.cpuPercent(from: $0, to: now) }
             raw[process.key] = now
             guard let cpu else { continue }   // first reading: no delta yet
-            var u = next[process.key] ?? Usage(cpuPercent: 0, memoryBytes: 0,
-                                               cpuHistory: [], memoryHistory: [])
-            u.cpuPercent = cpu
-            u.memoryBytes = now.footprintBytes
-            u.cpuHistory.append(cpu)
-            u.memoryHistory.append(Double(now.footprintBytes))
-            if u.cpuHistory.count > historyCap { u.cpuHistory.removeFirst(u.cpuHistory.count - historyCap) }
-            if u.memoryHistory.count > historyCap {
-                u.memoryHistory.removeFirst(u.memoryHistory.count - historyCap)
-            }
-            next[process.key] = u
+            next[process.key] = Usage(cpuPercent: cpu, memoryBytes: now.footprintBytes)
         }
         if next != usage { usage = next }
     }
@@ -298,17 +346,33 @@ final class MachineStatsSampler: Retainable {
 
     private func nameResolved(_ key: VMProcessKey, _ name: String) {
         nameObservations.removeValue(forKey: key)?.invalidate()
-        guard processes.contains(where: { $0.key == key }), serviceNames[key] != name else { return }
+        guard processIndex[key] != nil, serviceNames[key] != name else { return }
         serviceNames[key] = name
+        rebuildForeignRows()
+    }
+
+    /// Re-derive the Other Apps rows. Published only when one actually changed.
+    private func rebuildForeignRows() {
+        var next: [VMProcessKey: ForeignMachine] = [:]
+        for process in processes where !process.owner.isVelox {
+            next[process.key] = ForeignMachines.row(process, serviceName: serviceNames[process.key],
+                                                    tartHome: tartHome)
+        }
+        if next != foreignRows { foreignRows = next }
     }
 
     // MARK: - Lookups
 
+    func process(_ key: VMProcessKey) -> VMProcess? { processIndex[key] }
+
+    /// One other app's VM as its row shows it.
+    func foreignMachine(_ key: VMProcessKey) -> ForeignMachine? { foreignRows[key] }
+
     /// The process running the Velox bundle whose `Paths.comparablePath` is `path`
     /// (`MachineListing.comparablePath`). Both sides were resolved off main: no filesystem
-    /// access here.
+    /// access, no scan.
     func process(forBundlePath path: String) -> VMProcess? {
-        processes.first { bundlePaths[$0.key] == path }
+        bundleKeys[path].flatMap { processIndex[$0] }
     }
 
     /// The Docker engine's VM process (this app's, or `velox start`'s).
@@ -317,10 +381,17 @@ final class MachineStatsSampler: Retainable {
     }
 
     /// Where Tart keeps its VMs, as the last discovery classified them.
-    var tartHome: String? { ownerContext?.tartHome }
+    private var tartHome: String? { ownerContext?.tartHome }
 
     /// Other apps' VMs (UTM, Tart, …): read-only rows.
     var foreignProcesses: [VMProcess] {
         processes.filter { !$0.owner.isVelox }
+    }
+}
+
+private extension VMOwner {
+    var isVeloxMachine: Bool {
+        if case .veloxMachine = self { return true }
+        return false
     }
 }

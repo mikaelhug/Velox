@@ -11,7 +11,7 @@ import VeloxCore
 /// submits or dismisses, then goes straight into `MacInstaller.Provisioning` for one start.
 @MainActor
 @Observable
-final class MachinePanel {
+final class MachinePanel: PromptPanel {
     enum Prompt: Equatable {
         case newMachine
         case rename(id: String, name: String)
@@ -19,7 +19,6 @@ final class MachinePanel {
         case delete(id: String, name: String)
         /// Drop the row, keep the bundle.
         case remove(id: String, name: String)
-        case forceStop(id: String, name: String)
         /// Move an unreadable `machines.json` aside (bundles self-describe; re-addable).
         case resetList
     }
@@ -31,13 +30,8 @@ final class MachinePanel {
         case linuxISO
     }
 
-    private(set) var prompt: Prompt?
-    /// Single-field prompts: the new name for rename.
-    var text = ""
-    /// Raised after a prompt dismissed.
-    var error: String?
-
-    static let errorPresentationDelay = Duration.milliseconds(150)
+    /// `text` backs rename's field.
+    let prompts = PromptState<Prompt>()
 
     // MARK: - New VM draft
 
@@ -49,12 +43,13 @@ final class MachinePanel {
     var draftCPU = 2
     var draftMemoryGiB = 4
     var draftDiskGiB = 64
-    var draftFolder: URL = Paths.machines
+    /// Set by `beginNew` (Settings' default VM folder).
+    var draftFolder = URL(fileURLWithPath: "/")
 
     // macOS only: skip Setup Assistant (macOS 27 provisioning). Off by default.
     var draftSetUpAccount = false
-    var draftFullName = NSFullUserName()
-    var draftUsername = NSUserName()
+    var draftFullName = ""
+    var draftUsername = ""
     var draftPassword = ""
     var draftAutoLogin = true
     var draftRemoteLogin = false
@@ -63,11 +58,6 @@ final class MachinePanel {
     var draftError: String?
 
     // MARK: - Transitions
-
-    func begin(_ prompt: Prompt, suggesting text: String = "") {
-        self.prompt = prompt
-        self.text = text
-    }
 
     /// Open the New VM sheet with fresh defaults. `folder` is Settings' default VM folder.
     func beginNew(guest: MachineSpec.Guest = .linux, folder: URL) {
@@ -81,7 +71,7 @@ final class MachinePanel {
         draftImage = nil
         draftError = nil
         selectGuest(guest)
-        prompt = .newMachine
+        begin(.newMachine)
     }
 
     /// Switch the OS card: sizes and name follow the guest's defaults.
@@ -113,19 +103,9 @@ final class MachinePanel {
     }
 
     func dismiss() {
-        prompt = nil
-        text = ""
+        prompts.clear()
         draftPassword = ""
         draftError = nil
-    }
-
-    /// Dismiss the current prompt and report a failure once it is off screen.
-    func fail(_ message: String) {
-        dismiss()
-        Task { @MainActor [weak self] in
-            try? await Task.sleep(for: Self.errorPresentationDelay)
-            self?.error = message
-        }
     }
 
     // MARK: - Decisions (pure)
@@ -135,11 +115,12 @@ final class MachinePanel {
         return trimmed.isEmpty ? nil : trimmed
     }
 
-    /// Host limits for the sliders.
-    static var maxCPU: Int { VMConfiguration.clampCPUCount(ProcessInfo.processInfo.activeProcessorCount) }
-    static var maxMemoryGiB: Int {
+    /// Host limits for the sliders (read once).
+    static let maxCPU = VMConfiguration.clampCPUCount(ProcessInfo.processInfo.activeProcessorCount)
+    static let maxMemoryGiB =
         Int(VMConfiguration.clampMemory(ProcessInfo.processInfo.physicalMemory) / MachineSpec.gib)
-    }
+    /// Largest disk the sliders offer, GB.
+    static let maxDiskGiB = 2048
     var minMemoryGiB: Int { Int(MachineSpec.minimumMemory(for: draftGuest) / MachineSpec.gib) }
     var minDiskGiB: Int { Int(MachineSpec.minimumDiskBytes(for: draftGuest) / MachineSpec.gib) }
 
@@ -195,7 +176,7 @@ final class MachinePanel {
         switch prompt {
         case .newMachine: return draftProblem == nil
         case .rename: return proposedName != nil
-        case .delete, .remove, .forceStop, .resetList: return true
+        case .delete, .remove, .resetList: return true
         case .none: return false
         }
     }

@@ -52,29 +52,48 @@ public enum CheckpointKind: String, Sendable, Equatable {
 /// Other apps' VMs and the engine row are not modelled here — foreign VMs are read-only by
 /// definition, and the engine row has its own controller.
 public struct MachineCapabilities: Equatable, Sendable {
-    public let start: MachineCapability
+    /// What a Force Stop of a running guest costs; the quit's Force Stop prompt says it too.
+    public static let forceStopConfirm = "Unsaved work in the VM is lost."
+    /// What a Force Stop of an install costs: the window's Cancel and Force Stop both ask it.
+    public static let installStopConfirm = "Install progress is lost."
+    /// The save/restore blocker a captured host USB device reports. VZ saves no USB device,
+    /// and a captured one can't be handed back across a save the way a medium is.
+    public static let passthroughBlocker = "USB devices"
+    /// A Suspend refused for a captured host USB device: the user can fix it.
+    public static let passthroughRefusal = "Detach USB devices first."
+
+    public private(set) var start: MachineCapability
     /// Install macOS into a VM that has none yet — the retry after a failed or cancelled
     /// install. Allowed exactly when `needsInstall`.
-    public let install: MachineCapability
+    public private(set) var install: MachineCapability
     /// Off, and no macOS installed: surfaces offer Install in place of Start.
     public let needsInstall: Bool
     /// Ask the guest to shut down.
     public let shutDown: MachineCapability
+    /// Attach a USB device, insert or eject a medium: the running guest only.
+    public let hotPlug: MachineCapability
     public let forceStop: MachineCapability
     public let pause: MachineCapability
     public let resume: MachineCapability
-    public let suspend: MachineCapability
-    public let checkpoint: MachineCapability
+    public private(set) var suspend: MachineCapability
+    public private(set) var checkpoint: MachineCapability
     /// Non-nil exactly when `checkpoint` is allowed.
-    public let checkpointKind: CheckpointKind?
-    public let revert: MachineCapability
+    public private(set) var checkpointKind: CheckpointKind?
+    public private(set) var revert: MachineCapability
+    /// Rename or delete a checkpoint. Never touches the live disks, so allowed while running.
+    public private(set) var manageCheckpoints: MachineCapability
     /// CPU, RAM, disks, NICs, devices — anything that changes the built hardware.
-    public let editHardware: MachineCapability
-    public let duplicate: MachineCapability
+    public private(set) var editHardware: MachineCapability
+    /// Name, notes and view settings: no hardware, so allowed while running.
+    public private(set) var editSettings: MachineCapability
+    public private(set) var rename: MachineCapability
+    public private(set) var duplicate: MachineCapability
+    /// Move the bundle to another folder.
+    public private(set) var move: MachineCapability
     /// Move the bundle to the Trash.
-    public let delete: MachineCapability
+    public private(set) var delete: MachineCapability
     /// Drop the row, keep the bundle. Also how a "Not found" row goes away.
-    public let removeFromList: MachineCapability
+    public private(set) var removeFromList: MachineCapability
 
     /// - Parameters:
     ///   - state: this process's view of the VM.
@@ -90,6 +109,14 @@ public struct MachineCapabilities: Equatable, Sendable {
     ///     it; no silent full-copy fallback). Suspend does not: its state is renamed into place.
     ///   - installed: false for a macOS VM no install has completed for (never booted, and no
     ///     install finished this run). Start is refused then: there is nothing to boot.
+    ///   - restoringStarts: `.restoring` is a start resuming a saved state (Force Stop cancels
+    ///     it). False while a powered-off revert swaps files: no VM exists to stop.
+    ///   - snapshotBusy: a checkpoint, revert, rename or delete is running, named for the user
+    ///     (nil when idle). Nothing that boots, saves, clones or replaces the bundle may start
+    ///     beside it.
+    ///   - fileJob: a Duplicate or Move of the bundle is running, named for the user
+    ///     ("Copying…"). Nothing that boots, writes or moves the bundle may start beside it.
+    ///   - fileJobsOpen: false while a quit or update is under way: no Duplicate or Move may start.
     public init(state: MachineRunState,
                 bundleExists: Bool = true,
                 lockedElsewhere: Bool = false,
@@ -97,23 +124,28 @@ public struct MachineCapabilities: Equatable, Sendable {
                 checkpointCount: Int = 0,
                 liveCheckpointCount: Int = 0,
                 volumeCanClone: Bool = true,
-                installed: Bool = true) {
+                installed: Bool = true,
+                restoringStarts: Bool = true,
+                snapshotBusy: String? = nil,
+                fileJob: String? = nil,
+                fileJobsOpen: Bool = true) {
         if !bundleExists {
             let nf = MachineCapability.blocked("Not found.")
             install = nf; needsInstall = false
-            start = nf; shutDown = nf; forceStop = nf; pause = nf; resume = nf; suspend = nf
-            checkpoint = nf; checkpointKind = nil; revert = nf; editHardware = nf
-            duplicate = nf; delete = nf
+            start = nf; shutDown = nf; hotPlug = nf; forceStop = nf; pause = nf; resume = nf
+            suspend = nf; checkpoint = nf; checkpointKind = nil; revert = nf
+            manageCheckpoints = nf; editHardware = nf
+            editSettings = nf; rename = nf; duplicate = nf; move = nf; delete = nf
             removeFromList = .allowed
             return
         }
         if lockedElsewhere {
-            let busy = MachineCapability.blocked("In use by another app.")
-            install = busy; needsInstall = false
-            start = busy; shutDown = busy; forceStop = busy; pause = busy; resume = busy
-            suspend = busy; checkpoint = busy; checkpointKind = nil; revert = busy
-            editHardware = busy; duplicate = busy; delete = busy
-            removeFromList = busy
+            let held = MachineCapability.blocked("In use by another app.")
+            install = held; needsInstall = false
+            start = held; shutDown = held; hotPlug = held; forceStop = held; pause = held
+            resume = held; suspend = held; checkpoint = held; checkpointKind = nil; revert = held
+            manageCheckpoints = held; editHardware = held; editSettings = held; rename = held; duplicate = held; move = held
+            delete = held; removeFromList = held
             return
         }
 
@@ -127,19 +159,27 @@ public struct MachineCapabilities: Equatable, Sendable {
         case .starting, .stopping, .saving, .restoring, .installing: transitioning = true
         default: transitioning = false
         }
-        let busy = MachineCapability.blocked("Busy.")
+        let busy: MachineCapability
+        switch state {
+        case .starting: busy = .blocked("Starting.")
+        case .stopping: busy = .blocked("Shutting down.")
+        case .saving: busy = .blocked("Saving.")
+        case .restoring: busy = .blocked("Resuming.")
+        case .installing: busy = .blocked("Installing.")
+        case .stopped, .suspended, .running, .paused: busy = .blocked("Shut down first.")
+        }
         let shutDownFirst = MachineCapability.blocked("Shut down first.")
 
         // Start: from off, or from a saved state (restore) — once something is installed.
         switch state {
         case .stopped, .suspended: start = installed ? .allowed : .blocked("Not installed.")
-        default: start = .blocked(transitioning ? "Busy." : "Already running.")
+        default: start = transitioning ? busy : .blocked("Already running.")
         }
 
         // Install: only into a VM with nothing installed, and only from off.
         needsInstall = !installed && !live
         if installed {
-            install = .blocked("Installed.")
+            install = .blocked("Already installed.")
         } else {
             install = live ? busy : .allowed
         }
@@ -150,25 +190,29 @@ public struct MachineCapabilities: Equatable, Sendable {
         case .stopped, .suspended: shutDown = .blocked("Not running.")
         default: shutDown = busy
         }
+        hotPlug = shutDown
 
-        // Force Stop is the way out of a hung guest, a stuck start or shutdown, or an install.
+        // Force Stop is the way out of a hung guest, a stuck start, shutdown, resume or install.
         // Never during a save: that would leave a torn state file. Suspended discards nothing
         // here — there is no VM to stop.
         switch state {
-        case .running, .paused, .starting, .stopping, .installing:
-            forceStop = .confirm("Unsaved work in the VM is lost.")
+        case .running, .paused, .starting, .stopping:
+            forceStop = .confirm(Self.forceStopConfirm)
+        case .installing: forceStop = .confirm(Self.installStopConfirm)
+        case .restoring: forceStop = restoringStarts ? .confirm("Cancels the resume.") : busy
         case .stopped, .suspended: forceStop = .blocked("Not running.")
-        case .saving, .restoring: forceStop = busy
+        case .saving: forceStop = busy
         }
 
         pause = state == .running ? .allowed
-            : .blocked(state == .paused ? "Already paused." : transitioning ? "Busy." : "Not running.")
-        resume = state == .paused ? .allowed
-            : .blocked(transitioning ? "Busy." : "Not paused.")
+            : state == .paused ? .blocked("Already paused.") : transitioning ? busy : .blocked("Not running.")
+        resume = state == .paused ? .allowed : transitioning ? busy : .blocked("Not paused.")
 
         switch state {
         case .running, .paused:
-            if let blocker = saveRestoreBlocker {
+            if saveRestoreBlocker == Self.passthroughBlocker {
+                suspend = .blocked(Self.passthroughRefusal)
+            } else if let blocker = saveRestoreBlocker {
                 suspend = .blocked("Not supported with \(blocker).")
             } else {
                 suspend = .allowed
@@ -179,12 +223,13 @@ public struct MachineCapabilities: Equatable, Sendable {
 
         // Checkpoints: disks are cloned (`clonefile`) — no volume support, no checkpoint.
         if !volumeCanClone {
-            checkpoint = .blocked("Volume can't clone.")
+            checkpoint = .blocked(MachineSnapshots.cloneUnsupportedReason)
             checkpointKind = nil
         } else {
             switch state {
             case .stopped:
-                checkpoint = .allowed; checkpointKind = .poweredOff
+                checkpoint = installed ? .allowed : .blocked("Not installed.")
+                checkpointKind = installed ? .poweredOff : nil
             case .suspended:
                 // Disks + the saved state, cloned together: reverting resumes it.
                 checkpoint = .allowed; checkpointKind = .live
@@ -201,7 +246,7 @@ public struct MachineCapabilities: Equatable, Sendable {
         if checkpointCount == 0 {
             revert = .blocked("No checkpoints.")
         } else if !volumeCanClone {
-            revert = .blocked("Volume can't clone.")
+            revert = .blocked(MachineSnapshots.cloneUnsupportedReason)
         } else if transitioning {
             revert = busy
         } else if live {
@@ -212,29 +257,56 @@ public struct MachineCapabilities: Equatable, Sendable {
             revert = .confirm("Current state is lost.")
         }
 
+        manageCheckpoints = .allowed
+
         // Hardware edits invalidate a saved state (any config difference fails restore, S2), so
         // editing a suspended VM discards it — with a confirm. Live checkpoints are kept (they
         // carry their own config.json), but their saved state is fingerprint-checked on revert
-        // and may cold-boot instead (S2 plan change 4, S2b plan change 3) — so warn.
+        // and one whose hardware no longer matches cold-boots instead — so warn.
         switch state {
         case .stopped:
-            editHardware = liveCheckpointCount > 0 ? .confirm("Live checkpoints may cold boot.") : .allowed
+            editHardware = liveCheckpointCount > 0 ? .confirm("Checkpoints will restart, not resume.") : .allowed
         case .suspended: editHardware = .confirm("Discards the suspended state.")
         default: editHardware = live && !transitioning ? shutDownFirst : busy
         }
 
+        editSettings = .allowed
+        rename = .allowed
+
         // Duplicate: stopped only (S7) — a saved state can't follow a new identity.
         switch state {
         case .stopped: duplicate = .allowed
-        case .suspended: duplicate = .blocked("Shut down first.")
+        case .suspended: duplicate = .blocked("Resume and shut down first.")
         default: duplicate = transitioning ? busy : shutDownFirst
         }
 
         switch state {
-        case .stopped, .suspended: delete = .confirm("Moves the VM to the Trash.")
-        default: delete = transitioning ? busy : shutDownFirst
+        case .stopped, .suspended:
+            delete = .confirm("Moves the VM to the Trash.")
+            move = .allowed
+        default:
+            delete = transitioning ? busy : shutDownFirst
+            move = delete
         }
 
         removeFromList = live ? (transitioning ? busy : shutDownFirst) : .allowed
+
+        if let snapshotBusy {
+            let held = MachineCapability.blocked(snapshotBusy)
+            start = held; install = held; suspend = held; checkpoint = held; checkpointKind = nil
+            revert = held; manageCheckpoints = held; editHardware = held; rename = held; duplicate = held; move = held
+            delete = held
+        }
+        if let fileJob {
+            let held = MachineCapability.blocked(fileJob)
+            start = held; install = held; suspend = held; checkpoint = held; checkpointKind = nil
+            revert = held; manageCheckpoints = held; editHardware = held; editSettings = held
+            rename = held
+            duplicate = held; move = held; delete = held; removeFromList = held
+        } else if !fileJobsOpen {
+            let closed = MachineCapability.blocked("Quitting or updating.")
+            if duplicate.isAllowed { duplicate = closed }
+            if move.isAllowed { move = closed }
+        }
     }
 }

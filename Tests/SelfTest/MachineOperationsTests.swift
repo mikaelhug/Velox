@@ -57,7 +57,7 @@ import VeloxCore
         lock?.release()
 
         try? Data("state".utf8).write(to: source.savedStateURL)
-        equal(fails { try MachineOperations.duplicate(id: src.id) }, "Shut down first.",
+        equal(fails { try MachineOperations.duplicate(id: src.id) }, "Resume and shut down first.",
               "duplicate refuses a suspended VM")
         try? fm.removeItem(at: source.savedStateURL)
 
@@ -130,7 +130,7 @@ import VeloxCore
         try? Data("fp".utf8).write(to: source.savedStateFingerprintURL)
         let bigger = boot.sizeBytes + (1 << 30)
         equal(fails { try MachineOperations.growDisk(id: src.id, diskID: boot.id, toBytes: bigger) },
-              "Discards the suspended state.", "grow on a suspended VM needs consent")
+              "VM is suspended. Try again.", "grow on a suspended VM needs consent")
         check(source.hasSavedState, "…and keeps the saved state without it")
         check((try? MachineOperations.growDisk(id: src.id, diskID: boot.id, toBytes: bigger,
                                                discardingSavedState: true)) != nil,
@@ -146,6 +146,25 @@ import VeloxCore
         check(fails { try MachineOperations.addDisk(id: src.id, sizeBytes: 2 << 30) }?
               .contains("Revert pending") == true, "disk edits refuse a pending revert")
         try? fm.removeItem(at: source.revertJournalURL)
+
+        equal(fails { try MachineOperations.removeDisk(id: src.id, diskID: boot.id) },
+              "Boot disk can't be removed.", "remove refuses the boot disk")
+        if let added {
+            let file = source.diskURL(added)
+            try? Data("state".utf8).write(to: source.savedStateURL)
+            equal(fails { try MachineOperations.removeDisk(id: src.id, diskID: added.id) },
+                  "VM is suspended. Try again.", "remove on a suspended VM needs consent")
+            check(fm.fileExists(atPath: file.path), "…and keeps the disk without it")
+            let trashed = try? MachineOperations.removeDisk(id: src.id, diskID: added.id,
+                                                            discardingSavedState: true)
+            check(trashed != nil, "remove a data disk with consent")
+            if let t = trashed ?? nil { try? fm.removeItem(at: t) }   // keep the user's Trash clean
+            equal((try? source.loadSpec())?.disks.map(\.id), [boot.id], "spec drops the removed disk")
+            check(!fm.fileExists(atPath: file.path) && !source.hasSavedState,
+                  "remove moved the file out and discarded the saved state")
+            equal(fails { try MachineOperations.removeDisk(id: src.id, diskID: added.id) },
+                  "Disk not found.", "removing it again: not found")
+        }
     }
 
     // MARK: Time Machine
@@ -169,6 +188,20 @@ import VeloxCore
               "Box 2.veloxvm", "clash gets a number")
         equal(MachineBundle.availableURL(for: "Box", in: dir),
               MachineBundle.availableURL(fileName: "Box", in: dir), "for: delegates to fileName:")
+        // isAvailableURLVariant recognises every name availableURL hands out, and no other.
+        var produced: [String] = []
+        for _ in 0..<3 {
+            let next = MachineBundle.availableURL(fileName: "Box", in: dir)
+            produced.append(next.deletingPathExtension().lastPathComponent)
+            try? fm.createDirectory(at: next, withIntermediateDirectories: false)
+        }
+        equal(produced, ["Box 2", "Box 3", "Box 4"], "clash names count up")
+        check((["Box"] + produced).allSatisfy { MachineBundle.isAvailableURLVariant($0, of: "Box") },
+              "isAvailableURLVariant accepts availableURL's names")
+        for other in ["Box 1", "Box 0", "Box ", "Box x", "Boxes", "Box 2 2", "Other"] {
+            check(!MachineBundle.isAvailableURLVariant(other, of: "Box"),
+                  "isAvailableURLVariant rejects “\(other)”")
+        }
         try? fm.removeItem(at: dir)
     }
 
@@ -269,13 +302,16 @@ import VeloxCore
         if case .copyOfListed(_, let listed) = try? MachineOperations.inspectExisting(at: copyURL) {
             equal(listed, "Loose", "a Finder copy is recognised")
         } else { check(false, "a Finder copy is recognised") }
-        equal(fails { try MachineOperations.addExisting(at: copyURL) }, "Already listed.",
+        equal(fails { try MachineOperations.addExisting(at: copyURL) }, MachineStore.alreadyListed,
               "a copy needs asCopy")
-        try? fm.createDirectory(at: MachineBundle(url: copyURL).checkpointsDirectory
-            .appendingPathComponent("bbbb0001"), withIntermediateDirectories: true)
+        let copyBundle = MachineBundle(url: copyURL)
+        check((try? MachineSnapshots.create(in: copyBundle)) != nil, "checkpoint the copy")
         equal(fails { try MachineOperations.addExisting(at: copyURL, asCopy: true) },
               "Has checkpoints. Use Duplicate.", "a copy with checkpoints is refused")
-        try? fm.removeItem(at: MachineBundle(url: copyURL).checkpointsDirectory)
+        try? fm.removeItem(at: copyBundle.checkpointsDirectory)
+        // A staging leftover is not a checkpoint.
+        try? fm.createDirectory(at: copyBundle.checkpointsDirectory
+            .appendingPathComponent("bbbb0001.tmp"), withIntermediateDirectories: true)
         try? Data("state".utf8).write(to: MachineBundle(url: copyURL).savedStateURL)
         let fresh = try? MachineOperations.addExisting(at: copyURL, asCopy: true)
         check(fresh != nil && fresh?.id != looseSpec.id, "asCopy lists it under a new id")

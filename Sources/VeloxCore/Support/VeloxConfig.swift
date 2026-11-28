@@ -166,7 +166,7 @@ public struct VeloxConfig: Codable, Sendable, Equatable {
     /// The one resolver of that folder (Settings, New VM): unset or empty is `~/.velox/machines`.
     public var machineFolderURL: URL {
         guard let path = machineFolder, !path.isEmpty else { return Paths.machines }
-        return URL(fileURLWithPath: (path as NSString).expandingTildeInPath, isDirectory: true)
+        return URL(fileURLWithPath: path, isDirectory: true)
     }
 
     /// Host bind address for published ports, parsed and validated.

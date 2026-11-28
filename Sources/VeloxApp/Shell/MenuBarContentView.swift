@@ -1,4 +1,3 @@
-import AppKit
 import SwiftUI
 import VeloxCore
 
@@ -12,10 +11,7 @@ import VeloxCore
 /// its own measurement, so the hidden tab costs nothing either.
 struct MenuBarContentView: View {
     @Environment(EngineController.self) private var engine
-    @Environment(\.openWindow) private var openWindow
     @AppStorage(MenuBarTab.storageKey) private var tab: MenuBarTab = .containers
-
-    private static let maxRows = 7
 
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
@@ -46,20 +42,15 @@ struct MenuBarContentView: View {
                 let running = store.containers.filter(\.isRunning)
                 Divider()
                 if running.isEmpty {
-                    Text("No running containers")
-                        .font(.caption).foregroundStyle(.secondary)
-                        .padding(.vertical, 2)
-                        .padding(.horizontal, 24)
+                    MenuBarNote("No running containers")
                 } else {
                     // Compose projects group under a small header with a stop-project
-                    // button; standalone containers list first. Up to 7 rows render
-                    // inline; beyond that the full list scrolls in a fixed-height
-                    // viewport (like the Wi-Fi menu) — every container stays reachable.
+                    // button; standalone containers list first.
                     let standalone = running.filter { $0.composeProject == nil }
                     let projects = Dictionary(grouping: running.filter { $0.composeProject != nil },
                                               by: { $0.composeProject ?? "" })
                         .sorted { $0.key < $1.key }
-                    let rows = VStack(alignment: .leading, spacing: 7) {
+                    MenuBarRows(count: running.count + projects.count) {
                         ForEach(standalone) { c in quickRow(c) }
                         ForEach(projects, id: \.key) { name, members in
                             HStack(spacing: 5) {
@@ -75,14 +66,11 @@ struct MenuBarContentView: View {
                             ForEach(members) { c in quickRow(c).padding(.leading, 10) }
                         }
                     }
-                    let headerRows = projects.count
-                    if running.count + headerRows <= Self.maxRows {
-                        rows
-                    } else {
-                        ScrollView { rows }.frame(height: 280)
-                    }
                     if let stats = engine.stats { UsageLine(stats: stats) }
                 }
+            } else {
+                Divider()
+                MenuBarNote(engine.state == .napping ? "Engine idle" : "Engine not running")
             }
             Divider()
             footer
@@ -93,10 +81,8 @@ struct MenuBarContentView: View {
         // the footer row plus a little air. Long names/domains truncate in
         // the rows (230pt text cap) rather than widening the panel.
         .frame(width:270, alignment: .leading)
-        .modifier(RetainStatsIfPresent(
-            stats: tab == .containers && engine.state.isRunning ? engine.stats : nil))
-        // Last, outside RetainStatsIfPresent's branch, so its measurement survives a stats
-        // store coming and going. The panel window would otherwise never shrink.
+        .retaining(tab == .containers && engine.state.isRunning ? engine.stats : nil)
+        // The panel window would otherwise never shrink.
         .fitsMenuBarPanelHeight()
     }
 
@@ -121,7 +107,7 @@ struct MenuBarContentView: View {
     private var header: some View {
         HStack(spacing: 8) {
             Label { Text(statusText).font(.callout.weight(.medium)) }
-                icon: { Image(nsImage: statusIcon) }
+                icon: { statusIcon }
                 .labelStyle(.titleAndIcon)
             Spacer()
             engineControl
@@ -136,7 +122,7 @@ struct MenuBarContentView: View {
             // A disk move, workspace switch or clone owns the engine and drives it itself.
             ProgressView().controlSize(.small)
         } else if engine.needsOnboarding {
-            Button("Finish Setup…") { openDashboard() }.controlSize(.small)
+            Button("Finish Setup…") { AppPresence.openDashboard() }.controlSize(.small)
         } else if let control = EngineControl(engine) {
             Button(control.title) { control.run() }.controlSize(.small)
         } else {
@@ -146,12 +132,8 @@ struct MenuBarContentView: View {
 
     private var footer: some View {
         HStack {
-            Button("Dashboard") { openDashboard() }.keyboardShortcut("d")
-            Button("Settings") {
-                NSApp.activate(ignoringOtherApps: true)
-                openWindow(id: WindowID.settings)
-            }
-            .keyboardShortcut(",")
+            Button("Dashboard") { AppPresence.openDashboard() }.keyboardShortcut("d")
+            Button("Settings") { AppPresence.openSettings() }.keyboardShortcut(",")
             Spacer()
             // `AppTerminationDelegate` flushes the guest and stops the engine for every
             // quit route; don't stop it here as well. This is the explicit quit: running VMs
@@ -162,11 +144,6 @@ struct MenuBarContentView: View {
         .controlSize(.small)
     }
 
-    private func openDashboard() {
-        NSApp.activate(ignoringOtherApps: true)
-        openWindow(id: WindowID.dashboard)
-    }
-
     /// Status line. While Resource Saver is reclaiming idle RAM, say so — it
     /// matches the moon badge on the menu-bar icon.
     private var statusText: String {
@@ -174,34 +151,10 @@ struct MenuBarContentView: View {
         return "Velox is \(engine.state.label.lowercased())"
     }
 
-    private var statusIcon: NSImage {
-        Self.tintedSymbol(engine.state.menuBarSymbol, color: statusColor)
-    }
-
-    private var statusColor: NSColor {
-        switch engine.state {
-        case .running: return .systemGreen
-        case .napping: return .systemIndigo
-        case .starting, .stopping: return .systemYellow
-        case .failed: return .systemRed
-        case .stopped: return .systemRed
-        }
-    }
-
-    private static func tintedSymbol(_ name: String, color: NSColor) -> NSImage {
-        let symbol = NSImage(systemSymbolName: name, accessibilityDescription: nil) ?? NSImage()
-        let configured = symbol.withSymbolConfiguration(.init(pointSize: 13, weight: .regular)) ?? symbol
-        let image = NSImage(size: NSSize(width: 16, height: 16))
-
-        image.lockFocus()
-        let rect = NSRect(origin: .zero, size: image.size)
-        configured.draw(in: rect, from: .zero, operation: .sourceOver, fraction: 1)
-        color.setFill()
-        rect.fill(using: .sourceAtop)
-        image.unlockFocus()
-
-        image.isTemplate = false
-        return image
+    private var statusIcon: some View {
+        Image(systemName: engine.state.menuBarSymbol)
+            .font(.system(size: 13))
+            .foregroundStyle(engine.state.tint)
     }
 }
 
@@ -281,15 +234,39 @@ private struct UsageLine: View {
         // than re-reducing `latest` here — which would also re-render this line on every raw
         // per-container sample.
         // Verbatim: Int interpolation in a Text literal is locale-formatted.
-        Text(verbatim: "\(Int(stats.totalCPU))% CPU · \(Format.bytes(stats.totalMemBytes)) RAM")
+        Text(verbatim: "\(Format.cpu(stats.totalCPU)) CPU · \(Format.bytes(stats.totalMemBytes)) RAM")
             .font(.caption2.monospacedDigit()).foregroundStyle(.secondary)
     }
 }
 
-/// `.retainingStats` needs a concrete store; the engine only has one while running.
-private struct RetainStatsIfPresent: ViewModifier {
-    let stats: StatsStore?
-    func body(content: Content) -> some View {
-        if let stats { content.retainingStats(stats) } else { content }
+/// A panel list: up to `maxRows` rows inline; beyond that the whole list scrolls in a
+/// fixed-height viewport (like the Wi-Fi menu), so every row stays reachable.
+struct MenuBarRows<Content: View>: View {
+    static var maxRows: Int { 7 }
+
+    /// Rows `content` draws, headers included.
+    let count: Int
+    @ViewBuilder let content: Content
+
+    var body: some View {
+        let rows = VStack(alignment: .leading, spacing: 7) { content }
+        if count <= Self.maxRows {
+            rows
+        } else {
+            ScrollView { rows }.frame(height: 280)
+        }
+    }
+}
+
+/// A one-line note in place of an empty list.
+struct MenuBarNote: View {
+    let text: String
+    init(_ text: String) { self.text = text }
+
+    var body: some View {
+        Text(text)
+            .font(.caption).foregroundStyle(.secondary)
+            .padding(.vertical, 2)
+            .padding(.horizontal, 24)
     }
 }

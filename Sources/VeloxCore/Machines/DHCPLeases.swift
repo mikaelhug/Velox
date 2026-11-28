@@ -2,8 +2,9 @@ import Darwin
 import Foundation
 
 // Guest IP discovery for VMs on VZNAT: macOS's own DHCP server (`bootpd`, run on demand by
-// vmnet) records every lease in `/var/db/dhcpd_leases`, readable by any user. That file is the
-// ONLY source of a guest's IP — never an ARP scan, never a guest agent (spike S5).
+// vmnet) records every lease in `/var/db/dhcpd_leases`, readable by any user. For a VM without
+// a vmnet reservation that file is the source of its IP — never an ARP scan, never a guest agent
+// (spike S5). A reserved vmnet IP comes from `MachineNetwork.reservedIP(forMAC:)` instead.
 //
 // Format, one block per client:
 //
@@ -122,11 +123,6 @@ public enum DHCPLeases {
         return bytes
     }
 
-    /// bootpd's spelling of a MAC: lowercase hex, leading zeros stripped per octet.
-    public static func bootpdSpelling(_ mac: [UInt8]) -> String {
-        mac.map { String($0, radix: 16) }.joined(separator: ":")
-    }
-
     /// The lease for `mac`: Ethernet (htype 1) entries only, newest expiry wins, ties go to the
     /// entry first in the file (bootpd writes most-recently-updated first). Expired leases are
     /// returned too — the caller judges them (`status`).
@@ -203,7 +199,6 @@ public final class DHCPLeaseWatcher: @unchecked Sendable {
     // Confined to `queue`.
     private var source: DispatchSourceFileSystemObject?
     private var lastStamp: LeaseFileStamp?
-    private var hasDelivered = false
 
     /// `filePath` is overridable for tests; the watched directory is its parent.
     public init(filePath: String = DHCPLeases.path,
@@ -241,16 +236,14 @@ public final class DHCPLeaseWatcher: @unchecked Sendable {
             source?.cancel()
             source = nil
             lastStamp = nil
-            hasDelivered = false
         }
     }
 
     /// Runs on `queue`.
     private func reload(force: Bool) {
         let stamp = LeaseFileStamp.of(path: filePath)
-        if !force, hasDelivered, stamp == lastStamp { return }
+        if !force, stamp == lastStamp { return }
         lastStamp = stamp
-        hasDelivered = true
         // A rename is atomic, so this read is always a complete file. A read that still lacks
         // a guest's MAC just waits for the next event.
         onChange(stamp == nil ? [] : DHCPLeases.read(at: filePath))

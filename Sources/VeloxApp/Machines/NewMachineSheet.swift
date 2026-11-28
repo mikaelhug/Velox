@@ -29,7 +29,7 @@ private struct NewMachineSheetHost: ViewModifier {
 
 // MARK: - Sheet
 
-/// OS → source → hardware → location → (macOS) account. Every rule lives in `MachinePanel`
+/// OS → name → source → hardware → location → (macOS) account. Every rule lives in `MachinePanel`
 /// (`draftProblem`, `makeSpec`, `provisioning`); this view only binds to it. The password sits
 /// in `panel.draftPassword` until Create or Cancel, which clear it — it is never written.
 struct NewMachineSheet: View {
@@ -61,9 +61,11 @@ struct NewMachineSheet: View {
                 .padding(.bottom, 4)
 
             Form {
+                Section {
+                    TextField("Name", text: $panel.draftName)
+                }
                 sourceSection
                 Section("Hardware") {
-                    TextField("Name", text: $panel.draftName)
                     LabeledContent("CPUs") {
                         IntSlider(value: $panel.draftCPU, range: 1...max(1, MachinePanel.maxCPU),
                                   unit: panel.draftCPU == 1 ? "core" : "cores")
@@ -74,7 +76,7 @@ struct NewMachineSheet: View {
                     }
                     LabeledContent("Disk") {
                         IntSlider(value: $panel.draftDiskGiB, range: diskRange,
-                                  step: 8, unit: "GB")
+                                  step: IntSlider.diskStep(upper: diskRange.upperBound), unit: "GB")
                     }
                 }
                 locationSection
@@ -93,7 +95,7 @@ struct NewMachineSheet: View {
         .frame(width: 500)
         .fileImporter(
             isPresented: $showsImporter,
-            allowedContentTypes: importTarget == .folder ? [.folder] : imageTypes
+            allowedContentTypes: importTarget == .folder ? [.folder] : Self.imageTypes(panel.draftSource)
         ) { result in
             guard case .success(let url) = result else { return }
             if importTarget == .folder { panel.draftFolder = url }
@@ -107,9 +109,9 @@ struct NewMachineSheet: View {
 
     private var guestCards: some View {
         HStack(spacing: 10) {
-            GuestCard(title: "macOS", symbol: "apple.logo",
+            GuestCard(title: "macOS", symbol: MachineSpec.Guest.macOS.symbol,
                       isSelected: panel.draftGuest == .macOS) { select(.macOS) }
-            GuestCard(title: "Linux", symbol: "terminal",
+            GuestCard(title: "Linux", symbol: MachineSpec.Guest.linux.symbol,
                       isSelected: panel.draftGuest == .linux) { select(.linux) }
         }
         .disabled(creating)
@@ -176,25 +178,27 @@ struct NewMachineSheet: View {
                               style: StrokeStyle(lineWidth: 1.5, dash: panel.draftImage == nil ? [5] : [])))
         .contentShape(Rectangle())
         .dropDestination(for: URL.self) { urls, _ in
-            guard let url = urls.first(where: Self.isImage) else { return false }
+            guard let url = urls.first(where: Self.isDroppableImage) else { return false }
             panel.useImage(url)
             panel.draftError = nil
             return true
         } isTargeted: { dropTargeted = $0 }
     }
 
-    private var imageTypes: [UTType] {
-        let iso = UTType(filenameExtension: "iso") ?? .diskImage
-        let ipsw = UTType(filenameExtension: "ipsw") ?? .data
-        switch panel.draftSource {
-        case .ipsw:        return [ipsw]
-        case .linuxISO:    return [iso, .diskImage]
-        case .latestMacOS: return [iso, ipsw]
+    /// What the file importer offers for `source`.
+    private static func imageTypes(_ source: MachinePanel.Source) -> [UTType] {
+        switch source {
+        case .ipsw:        return [.ipsw]
+        case .linuxISO:    return [.isoImage, .diskImage]
+        case .latestMacOS: return []
         }
     }
 
-    private static func isImage(_ url: URL) -> Bool {
-        url.isFileURL && ["iso", "ipsw"].contains(url.pathExtension.lowercased())
+    /// A drop takes anything either importer would, so it can switch the OS card.
+    private static func isDroppableImage(_ url: URL) -> Bool {
+        guard url.isFileURL, let type = UTType(filenameExtension: url.pathExtension) else { return false }
+        let accepted = imageTypes(.ipsw) + imageTypes(.linuxISO)
+        return accepted.contains { type.conforms(to: $0) }
     }
 
     // MARK: Location
@@ -204,7 +208,7 @@ struct NewMachineSheet: View {
             LabeledContent {
                 Button("Change…") { choose(.folder) }
             } label: {
-                Text(displayPath(panel.draftFolder))
+                Text(Format.tildePath(panel.draftFolder))
                     .lineLimit(1).truncationMode(.middle)
                     .help(panel.draftFolder.path(percentEncoded: false))
             }
@@ -226,10 +230,6 @@ struct NewMachineSheet: View {
         guard !Task.isCancelled else { return }
         let warning = MachinePanel.folderWarning(supportsCloning: supportsCloning)
         if warning != folderWarning { folderWarning = warning }
-    }
-
-    private func displayPath(_ url: URL) -> String {
-        (url.path(percentEncoded: false) as NSString).abbreviatingWithTildeInPath
     }
 
     // MARK: Account (macOS)
@@ -278,7 +278,6 @@ struct NewMachineSheet: View {
                     .disabled(creating)
                 Button("Create") { create() }
                     .keyboardShortcut(.defaultAction)
-                    .buttonStyle(.glassProminent)
                     .disabled(creating || !panel.primaryEnabled)
             }
         }
@@ -304,7 +303,7 @@ struct NewMachineSheet: View {
 
     private var diskRange: ClosedRange<Int> {
         let low = panel.minDiskGiB
-        return low...max(low + 8, 1024)
+        return low...max(low + 8, MachinePanel.maxDiskGiB)
     }
 }
 

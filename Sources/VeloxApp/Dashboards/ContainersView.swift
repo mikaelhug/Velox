@@ -310,7 +310,7 @@ struct ContainersView: View {
             }
         }
         .persistTableLayout(tableLayout, "containers3")
-        .retainingStats(stats)
+        .retaining(stats)
         // No uptime re-list: rows render "Up …" from each container's lifecycle anchor
         // (dockerd's StartedAt/FinishedAt, fetched once per transition) with
         // self-ticking relative date text — the system updates the label, events
@@ -841,11 +841,8 @@ struct UptimeBadge: View {
 
     var body: some View {
         content
-            .font(.caption)
             .lineLimit(1)
-            .padding(.horizontal, 7).padding(.vertical, 2)
-            .background(tint.opacity(0.16), in: Capsule())
-            .foregroundStyle(tint)
+            .statusCapsule(tint: tint)
             .help(container.status)
     }
 
@@ -885,24 +882,17 @@ struct PendingBadge: View {
     let label: String
     let tint: Color
 
-    init(label: String, tint: Color) {
-        self.label = label
-        self.tint = tint
-    }
-
-    init(action: PendingAction) {
-        self.init(label: action.label, tint: action.tint)
-    }
-
     var body: some View {
         HStack(spacing: 4) {
             ProgressView().controlSize(.mini).tint(tint)
-            Text(label).font(.caption).lineLimit(1)
+            Text(label).lineLimit(1)
         }
-        .padding(.horizontal, 7).padding(.vertical, 2)
-        .background(tint.opacity(0.16), in: Capsule())
-        .foregroundStyle(tint)
+        .statusCapsule(tint: tint)
     }
+}
+
+extension PendingBadge {
+    init(action: PendingAction) { self.init(label: action.label, tint: action.tint) }
 }
 
 #if DEBUG

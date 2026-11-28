@@ -2628,7 +2628,7 @@ do {
         _ = try MachineConfigurationBuilder.build(spec: spec, bundle: bundle, purpose: .restore)
         check(false, "restore with a missing share folder must throw")
     } catch let VeloxError.machine(message) {
-        equal(message, "Reconnect shared folder to resume.", "restore: missing share refused up front")
+        equal(message, "Shared folder missing. Can't resume.", "restore: missing share refused up front")
     } catch {
         check(false, "restore: missing share threw the wrong error: \(error)")
     }
@@ -2643,10 +2643,11 @@ equal(MachineNetwork.canonicalMAC("03:ab:cd:00:00:01"), nil, "reservation MAC: m
 equal(MachineNetwork.canonicalMAC(" 02:AB:cd:00:00:0F "), "02:ab:cd:00:00:0f",
       "reservation MAC: local unicast canonicalized")
 runEntitlementsTests()
-runP4HDRTests()
+runMachineHDRTests()
 runControllerLifecycleTests()
 await runRetainGateTests()
-runP2SessionCheckpointsTests()
+runInFlightJoinTests()
+runSessionCheckpointsTests()
 runMachineSettingsTests()
 runDeepLinkTests()
 runFDIOTests()
@@ -2919,7 +2920,7 @@ do {
     // The installer owns the VM: no second install, nothing offered in its place.
     let running = MachineCapabilities(state: .installing, installed: false)
     check(!running.needsInstall, "installing ⇒ no install offer")
-    equal(running.install.reason, "Busy.", "install refused while installing")
+    equal(running.install.reason, "Installing.", "install refused while installing")
     // Installed (every Linux VM; a macOS VM once booted or installed this run).
     let done = MachineCapabilities(state: .stopped)
     check(!done.needsInstall && !done.install.isAllowed, "installed ⇒ no install")
@@ -2941,8 +2942,9 @@ do {
     func source(_ name: String) -> String {
         (try? String(contentsOf: state.appendingPathComponent(name), encoding: .utf8)) ?? ""
     }
-    let session = source("MachineSession.swift")
-    let controller = source("MachineController.swift")
+    let session = source("MachineSession.swift") + source("MachineSession+Checkpoints.swift")
+        + source("MachineSession+Install.swift")
+    let controller = source("MachineController.swift") + source("MachineController+Quit.swift")
     let usb = source("MachineUSBAttachments.swift")
     check(!session.isEmpty && !controller.isEmpty && !usb.isEmpty, "VM state sources readable")
     // 1. Save and hot-plug slots are released off main: the @MainActor session never ends
@@ -2962,7 +2964,7 @@ do {
     check(controller.contains("MachineLink.hotPlugBusy"), "quit retries a Suspend refused USB busy")
     // 3. A restore failure keeps a fingerprint-matched Suspended.vzvmsave (VZ 12 included).
     check(!session.contains("restoreFailureDiscardsState"), "no restore error discards a matched state")
-    check(session.contains("throw checkpointState == nil ? ResumeFailedStateKept"),
+    check(source("MachineSteps.swift").contains("throw fromCheckpoint ? restoreError : ResumeFailedStateKept"),
           "a failed resume of Suspended.vzvmsave keeps it and fails the start")
     check(session.contains("func startFresh()"), "Start Fresh is the explicit discard")
 }
@@ -2993,18 +2995,21 @@ section("Secure Boot block notice")
 do {
     func blocked(linux: Bool = true, secureBoot: Bool = true, ranFor: TimeInterval? = 1.2,
                  offset: Int64? = 4096, size: Int64? = 4096) -> Bool {
-        VMManager.secureBootLikelyBlocked(linux: linux, secureBoot: secureBoot, ranFor: ranFor,
-                                          consoleOffset: offset, consoleSize: size)
+        var spec = MachineSpec.defaults(for: linux ? .linux : .macOS, name: "SB", hostCPUs: 8,
+                                        hostMemory: 16 << 30)
+        spec.secureBoot = secureBoot
+        return spec.secureBootLikelyBlocked(ranFor: ranFor, consoleOffset: offset, consoleSize: size)
     }
     check(blocked(), "Linux + Secure Boot, ended in 1.2 s, silent console ⇒ notice")
     check(blocked(size: 0), "console truncated or missing counts as silent")
     check(!blocked(size: 4097), "a console that grew ⇒ the loader ran, no notice")
     check(!blocked(ranFor: 6), "a run past the window ⇒ no notice")
-    check(!blocked(ranFor: VMManager.secureBootBlockWindow), "the window is exclusive")
+    check(!blocked(ranFor: MachineSpec.secureBootBlockWindow), "the window is exclusive")
     check(!blocked(secureBoot: false), "Secure Boot off ⇒ no notice")
     check(!blocked(linux: false), "macOS guest ⇒ no notice")
     check(!blocked(ranFor: nil), "unknown start ⇒ no claim")
     check(!blocked(offset: nil), "unknown console offset ⇒ no claim")
+    check(!blocked(size: nil), "unreadable console ⇒ no claim")
 }
 
 section("VM failed start & quit Force Stop confirm (source-pinned)")
@@ -3015,7 +3020,7 @@ do {
         (try? String(contentsOf: state.appendingPathComponent(name), encoding: .utf8)) ?? ""
     }
     let session = source("MachineSession.swift")
-    let controller = source("MachineController.swift")
+    let controller = source("MachineController.swift") + source("MachineController+Quit.swift")
     // failStart releases run.lock only after the VM is confirmed down (§11).
     if let range = session.range(of: "private func failStart("),
        let release = session.range(of: "runLock?.release()", range: range.upperBound..<session.endIndex),
@@ -3028,7 +3033,7 @@ do {
     if let range = controller.range(of: "if force {"),
        let end = controller.range(of: "return\n                }", range: range.upperBound..<controller.endIndex) {
         let body = controller[range.upperBound..<end.lowerBound]
-        check(body.contains("whenStopped(timeout: forceStopConfirmWait)"),
+        check(body.contains("whenStopped(timeout: MachineSteps.stopConfirmWait)"),
               "Force Stop answer confirms the VM is down")
         check(!body.contains("forceStop(completion: finish)"),
               "Force Stop answer never finishes on the stop request alone")

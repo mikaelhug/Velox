@@ -83,17 +83,17 @@ public enum VMConfiguration {
         }
     }
 
-    /// Build the VM configuration.
-    ///
-    /// `extraShares` lists additional host directories to expose to the guest
-    /// over VirtioFS (the File Sharing setting). The host `/Users` share is
-    /// always present so `docker run -v /Users/…` keeps working.
     /// Whether this Mac can give the guest nested virtualization (M3+).
     /// Drives the Settings toggle's availability.
     public static var nestedVirtualizationSupported: Bool {
         VZGenericPlatformConfiguration.isNestedVirtualizationSupported
     }
 
+    /// Build the VM configuration.
+    ///
+    /// `extraShares` lists additional host directories to expose to the guest
+    /// over VirtioFS (the File Sharing setting). The host `/Users` share is
+    /// always present so `docker run -v /Users/…` keeps working.
     public static func build(image: GuestImage,
                              dataDisk: URL? = nil,
                              resources: Resources = .default,
@@ -102,12 +102,16 @@ public enum VMConfiguration {
                              nestedVirtualization: Bool = false)
         throws -> VZVirtualMachineConfiguration
     {
-        let config = try assemble(image: image, dataDisk: dataDisk, resources: resources,
-                                  extraShares: extraShares, consoleOutput: consoleOutput,
-                                  nestedVirtualization: nestedVirtualization)
-        do {
-            try config.validate()
-        } catch {
+        try validated(assemble(image: image, dataDisk: dataDisk, resources: resources,
+                               extraShares: extraShares, consoleOutput: consoleOutput,
+                               nestedVirtualization: nestedVirtualization))
+    }
+
+    /// `config` after VZ's `validate()`; a rejection becomes `.configurationInvalid`. The one
+    /// validate wrapper for the engine and every user VM.
+    public static func validated(_ config: VZVirtualMachineConfiguration) throws
+        -> VZVirtualMachineConfiguration {
+        do { try config.validate() } catch {
             throw VeloxError.configurationInvalid(error.localizedDescription)
         }
         return config
@@ -115,6 +119,9 @@ public enum VMConfiguration {
 
     /// `config.label` of the engine VM (pinned by the selftest).
     public static let engineDisplayLabel = "Docker Engine"
+
+    /// The Rosetta VirtioFS tag (`mount -t virtiofs rosetta /media/rosetta`), engine and VMs.
+    public static let rosettaTag = "rosetta"
 
     /// The engine's configuration exactly as `build` attaches it, before `validate()`.
     /// Split out only so the selftest can pin the devices in an unsigned binary: `validate()`
@@ -223,10 +230,7 @@ public enum VMConfiguration {
         // /dev/vdb = the persistent data disk for /var/lib/docker (formatted +
         // mounted in-guest by vinit). Order matters — it defines the device names.
         var storage: [VZStorageDeviceConfiguration] = []
-        // Cache the read-only erofs root in the host page cache: dockerd / containerd /
-        // runc / containerd-shim are demand-paged from here and re-read on every single
-        // container spawn, so keeping their hot pages in host RAM avoids re-reading (and
-        // re-decompressing) the image each time. `.none` sync — there are no writes.
+        // /dev/vda: read-only erofs root, page-cached — see `readOnlyImageAttachment`.
         let rootAttachment = try readOnlyImageAttachment(url: image.rootDiskURL)
         storage.append(VZVirtioBlockDeviceConfiguration(attachment: rootAttachment))
         if let dataDisk, FileManager.default.fileExists(atPath: dataDisk.path) {
@@ -317,7 +321,7 @@ public enum VMConfiguration {
 
     /// The Rosetta x86-64 runtime as a VirtioFS device for a Linux guest, or nil where this
     /// Mac can't offer it (not installed — logged with the fix — or not supported).
-    public static func rosettaShareDevice(tag: String = "rosetta") -> VZVirtioFileSystemDeviceConfiguration? {
+    public static func rosettaShareDevice() -> VZVirtioFileSystemDeviceConfiguration? {
         switch VZLinuxRosettaDirectoryShare.availability {
         case .installed:
             do {
@@ -335,7 +339,7 @@ public enum VMConfiguration {
                 // inert: identical timings to no option. Reaching every container would need a
                 // per-netns relay that loses the race with the container's first exec, or an
                 // OCI-runtime wrapper injecting a bind mount — not worth a new component.
-                let device = VZVirtioFileSystemDeviceConfiguration(tag: tag)
+                let device = VZVirtioFileSystemDeviceConfiguration(tag: rosettaTag)
                 device.share = rosetta
                 return device
             } catch {

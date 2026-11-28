@@ -108,7 +108,7 @@ struct ContainerUsageCell: View {
     var body: some View {
         let sample = stats.latest[containerID]
         return HStack(spacing: 14) {
-            metric(title: "CPU", value: sample.map { String(format: "%.0f%%", $0.cpuPercent) } ?? "—")
+            metric(title: "CPU", value: sample.map { Format.cpu($0.cpuPercent) } ?? "—")
             metric(title: "MEM", value: sample.map { Format.bytes($0.memoryBytes) } ?? "—")
         }
     }
@@ -119,20 +119,4 @@ struct ContainerUsageCell: View {
             Text(value).font(.callout.monospacedDigit())
         }
     }
-}
-
-extension View {
-    /// Keep `target` retained — its work running — while this view is on screen. The
-    /// keep-alive task holds until the view disappears (the `.task` is cancelled), then
-    /// releases; the target stops after the last release (with its `RetainGate` grace).
-    func retaining(_ target: some Retainable) -> some View {
-        task {
-            target.retain()
-            defer { target.release() }
-            while !Task.isCancelled { try? await Task.sleep(for: .seconds(3600)) }
-        }
-    }
-
-    /// Keep `stats` retained — its streams running — while this view is on screen.
-    func retainingStats(_ stats: StatsStore) -> some View { retaining(stats) }
 }

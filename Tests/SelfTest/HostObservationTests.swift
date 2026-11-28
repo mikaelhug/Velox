@@ -60,7 +60,8 @@ private let leaseFixture = """
     check(DHCPLeases.parseMAC("2:3:0:13:8:1d8") == nil, "3-digit octet rejected")
     check(DHCPLeases.parseMAC("2:3::13:8:d8") == nil, "empty octet rejected")
     check(DHCPLeases.parseMAC("2:3:0:13:8:zz") == nil, "non-hex rejected")
-    equal(DHCPLeases.bootpdSpelling(mac), "2:3:0:13:8:d8", "bootpd spelling strips zeros")
+    equal(DHCPLeases.parse("{\n\tip_address=10.0.0.9\n\thw_address=1,2:3:0:13:8:d8\n}\n").first?.macAddress ?? [],
+          mac, "bootpd's zero-stripped hw_address reads as the same bytes")
 
     let leases = DHCPLeases.parse(leaseFixture)
     equal(leases.count, 5, "blocks without ip_address skipped")
@@ -160,17 +161,14 @@ private let leaseFixture = """
 
 @MainActor private func probeCPUMathTests() {
     section("VMProcessProbe CPU math")
-    let tb = MachTimebase(numer: 125, denom: 3)
-    equal(tb.nanoseconds(24_000_000), 1_000_000_000, "24M ticks at 125/3 = 1 s")
     let a = VMProcessUsage(cpuTicks: 1_000, footprintBytes: 0, sampledAt: 10_000)
     let full = VMProcessUsage(cpuTicks: 1_000 + 24_000_000, footprintBytes: 0, sampledAt: 10_000 + 24_000_000)
-    equal(VMProcessProbe.cpuPercent(from: a, to: full, timebase: tb), 100, "one core for 1 s = 100%")
+    equal(VMProcessProbe.cpuPercent(from: a, to: full), 100, "one core for 1 s = 100%")
     let two = VMProcessUsage(cpuTicks: 1_000 + 48_000_000, footprintBytes: 0, sampledAt: 10_000 + 24_000_000)
-    equal(VMProcessProbe.cpuPercent(from: a, to: two, timebase: tb), 200, "two cores = 200%")
+    equal(VMProcessProbe.cpuPercent(from: a, to: two), 200, "two cores = 200%")
     let back = VMProcessUsage(cpuTicks: 10, footprintBytes: 0, sampledAt: 10_000 + 24_000_000)
-    equal(VMProcessProbe.cpuPercent(from: a, to: back, timebase: tb), 0, "counter went backwards → 0")
-    equal(VMProcessProbe.cpuPercent(from: a, to: a, timebase: tb), 0, "zero wall → 0")
-    equal(MachTimebase(numer: 1, denom: 1).nanoseconds(5), 5, "1/1 timebase is identity")
+    equal(VMProcessProbe.cpuPercent(from: a, to: back), 0, "counter went backwards → 0")
+    equal(VMProcessProbe.cpuPercent(from: a, to: a), 0, "zero wall → 0")
 
     let key = VMProcessKey(pid: 42, startSeconds: 1_800_000_000, startMicros: 500_000)
     equal(key.startedAt.timeIntervalSince1970, 1_800_000_000.5, "start time includes micros")
@@ -181,8 +179,10 @@ private let leaseFixture = """
 @MainActor private func probeOwnerClassificationTests() {
     section("VMProcessProbe owner classification")
     let h = "/Users/u"
-    let ctx = VMOwnerContext(home: h + "/", veloxRoot: h + "/.velox",
-                             veloxEngineDisks: ["/Volumes/Ext/Work/data.img"])
+    let ctx = VMOwnerContext(home: h + "/",
+                             veloxEngineDisks: [h + "/.velox/root.img", h + "/.velox/data.img",
+                                                h + "/.velox/workspaces/ab12cd34/data.img",
+                                                "/Volumes/Ext/Work/data.img"])
     func owner(_ files: [VMOpenFile]) -> VMOwner { VMProcessProbe.classify(files: files, context: ctx) }
     func rw(_ p: String) -> VMOpenFile { VMOpenFile(path: p, writable: true) }
     func ro(_ p: String) -> VMOpenFile { VMOpenFile(path: p, writable: false) }
@@ -198,12 +198,15 @@ private let leaseFixture = """
     equal(owner([rw(h + "/.velox/workspaces/ab12cd34/data.img")]), .veloxEngine, "engine on a workspace disk")
     equal(owner([rw("/Volumes/Ext/Work/data.img")]), .veloxEngine, "engine on a relocated workspace disk")
     equal(owner([rw("/Volumes/Ext/Other/data.img")]), .unknown, "unrelated data.img is not Velox")
+    equal(owner([rw(h + "/.velox/workspaces/99999999/data.img")]), .unknown,
+          "only the listed disks are the engine's, never a composed path")
+    equal(VMOwner.veloxEngine.label(), VMConfiguration.engineDisplayLabel, "engine label is the engine's VZ label")
     equal(owner([ro(h + "/.velox/cache/images/alpine.iso"), rw(h + "/VMs/Linux.veloxvm/Disks/main.img")]),
           .veloxMachine(bundlePath: h + "/VMs/Linux.veloxvm"), "Velox VM: bundle path extracted")
     equal(owner([rw(h + "/Library/Containers/com.utmapp.UTM/Data/Documents/Deb.utm/Data/disk.qcow2")]), .utm, "UTM")
     equal(owner([rw("/Volumes/X/Win.utm/Data/a.img")]), .utm, "UTM bundle elsewhere")
     equal(owner([rw(h + "/.tart/vms/sonoma/disk.img")]), .tart, "Tart default home")
-    let tartCtx = VMOwnerContext(home: h, veloxRoot: h + "/.velox", tartHome: "/Volumes/T/tart")
+    let tartCtx = VMOwnerContext(home: h, tartHome: "/Volumes/T/tart")
     equal(VMProcessProbe.classify(files: [rw("/Volumes/T/tart/vms/a/disk.img")], context: tartCtx), .tart,
           "Tart honours TART_HOME")
     equal(VMProcessProbe.classify(files: [rw(h + "/.tart/vms/a/disk.img")], context: tartCtx), .unknown,
@@ -242,6 +245,8 @@ private let leaseFixture = """
     print("  ..  discover: \(found.count) VZ processes in \(Int(Date().timeIntervalSince(t0) * 1000)) ms: "
           + found.map { "\($0.pid) \($0.owner.label())" }.joined(separator: ", "))
     check(found.allSatisfy { !$0.isOtherUser || $0.files.isEmpty }, "other users' rows carry no files")
+    check(found.allSatisfy { p in VMProcessProbe.identity(p.pid).map { $0.0 == p.key } ?? true },
+          "the process-table key matches the per-pid identity")
     let again = VMProcessProbe.discover(previous: Dictionary(found.map { ($0.key, $0) }, uniquingKeysWith: { a, _ in a }))
     check(again.allSatisfy { p in found.first { $0.key == p.key }.map { $0 == p } ?? true },
           "rediscovery reuses known processes")

@@ -14,13 +14,30 @@ import Foundation
 ///   buffered whole — an IPSW is ~15 GB.
 /// - **One writer per file.** `<dest>.lock` is held for the whole call; a second download to
 ///   the same `dest` (another window, a retry, another process) fails at once with "Already
-///   downloading." instead of sharing — and destroying — the first one's partial file.
-/// - **Event-driven progress** (§8): `progress` fires as bytes arrive, at most once per
-///   whole percent. Values are 0…1, or nil while the total is unknown.
+///   downloading." (`Failure.isBusy`) instead of sharing — and destroying — the first one's
+///   partial file. A caller that would rather wait uses `waitUntilUnlocked`, then retries.
+/// - **Event-driven progress** (§8): `progress` fires as bytes arrive — on each whole percent,
+///   or every ~0.3 s between them, so a slow link still shows bytes moving.
 public enum Downloader {
     public struct Failure: Error, LocalizedError, Sendable {
         public let message: String
+        /// Another download of the same `dest` holds its lock (`waitUntilUnlocked` waits it out).
+        public var isBusy = false
         public var errorDescription: String? { message }
+    }
+
+    /// Bytes on disk so far, and the full size when the server sent one.
+    public struct DownloadProgress: Sendable {
+        public let written: Int64
+        public let total: Int64?
+        /// A phase to show instead of the bytes (e.g. waiting for another download); nil while
+        /// bytes flow.
+        public var note: String? = nil
+        /// 0…1, or nil while the total is unknown.
+        public var fraction: Double? {
+            guard let total, total > 0 else { return nil }
+            return min(1, Double(written) / Double(total))
+        }
     }
 
     /// Download `url` to `dest`, resuming a previous partial download when the server allows.
@@ -36,7 +53,7 @@ public enum Downloader {
                                 userAgent: String = "velox",
                                 idleTimeout: TimeInterval = 60,
                                 reuseExisting: Bool = false,
-                                progress: (@Sendable (Double?) -> Void)? = nil) async throws {
+                                progress: (@Sendable (DownloadProgress) -> Void)? = nil) async throws {
         let fm = FileManager.default
         try fm.createDirectory(at: dest.deletingLastPathComponent(), withIntermediateDirectories: true)
         // The one non-blocking try-lock (`InstanceLock`, §10): held for the whole transfer,
@@ -44,36 +61,36 @@ public enum Downloader {
         // two tasks in this process exclude each other too.
         let lock: InstanceLock
         do { lock = try InstanceLock(at: lockURL(for: dest), busy: .machine("Already downloading.")) }
-        catch VeloxError.machine(let message) { throw Failure(message: message) }
+        catch VeloxError.machine(let message) { throw Failure(message: message, isBusy: true) }
         defer { lock.release() }
         if reuseExisting, fm.fileExists(atPath: dest.path) { return }
         let partial = partialURL(for: dest)
         // A resume the server can't honour (416, or a range that doesn't start where our bytes
         // end) discards the partial file and starts over — once.
-        if try await attempt(url, partial: partial, userAgent: userAgent,
+        if try await attempt(url, to: dest, userAgent: userAgent,
                              idleTimeout: idleTimeout, progress: progress) == .restart {
             removePartial(for: dest)
-            guard try await attempt(url, partial: partial, userAgent: userAgent,
+            guard try await attempt(url, to: dest, userAgent: userAgent,
                                     idleTimeout: idleTimeout, progress: progress) == .done else {
-                throw Failure(message: "Download failed: the server rejected the request.")
+                throw Failure(message: "Download failed. Try again.")
             }
         }
 
-        // Complete: publish atomically.
-        if fm.fileExists(atPath: dest.path) { try fm.removeItem(at: dest) }
-        try fm.moveItem(at: partial, to: dest)
-        try? fm.removeItem(at: partial.appendingPathExtension("validator"))
-        Storage.fsyncDirectory(dest.deletingLastPathComponent())
+        // Complete: publish atomically (F_FULLFSYNC, rename, directory fsync).
+        try Storage.publishFile(partial, as: dest)
+        try? fm.removeItem(at: validatorURL(for: dest))
     }
 
     private enum Outcome { case done, restart }
 
-    /// One HTTP request: resume `partial` if it has bytes and a validator, else start fresh.
-    private static func attempt(_ url: URL, partial: URL, userAgent: String,
+    /// One HTTP request: resume `dest`'s partial file if it has bytes and a validator, else
+    /// start fresh.
+    private static func attempt(_ url: URL, to dest: URL, userAgent: String,
                                 idleTimeout: TimeInterval,
-                                progress: (@Sendable (Double?) -> Void)?) async throws -> Outcome {
+                                progress: (@Sendable (DownloadProgress) -> Void)?) async throws -> Outcome {
         let fm = FileManager.default
-        let validatorURL = partial.appendingPathExtension("validator")
+        let partial = partialURL(for: dest)
+        let validatorURL = validatorURL(for: dest)
         var offset: UInt64 = 0
         var validator: String?
         if fm.fileExists(atPath: partial.path),
@@ -82,7 +99,7 @@ public enum Downloader {
             validator = text
         }
         // Bytes with no validator can't be resumed safely (nothing proves the file is the same).
-        if offset == 0 { try? fm.removeItem(at: partial); try? fm.removeItem(at: validatorURL) }
+        if offset == 0 { removePartial(for: dest) }
 
         var request = URLRequest(url: url)
         request.setValue(userAgent, forHTTPHeaderField: "User-Agent")
@@ -117,6 +134,23 @@ public enum Downloader {
         dest.appendingPathExtension("partial")
     }
 
+    /// Where `download` keeps the server's validator for `dest`'s partial bytes.
+    package static func validatorURL(for dest: URL) -> URL {
+        partialURL(for: dest).appendingPathExtension("validator")
+    }
+
+    /// The `dest` a download file belongs to: `dest` itself, its partial, or its validator.
+    /// Nil for anything else (lock files included: unlinking one races its next holder).
+    package static func owner(of file: URL) -> URL? {
+        let name = file.lastPathComponent
+        for suffix in [".partial.validator", ".partial", ""] where name.hasSuffix(suffix) {
+            let base = String(name.dropLast(suffix.count))
+            guard !base.isEmpty, !base.hasSuffix(".lock") else { return nil }
+            return file.deletingLastPathComponent().appendingPathComponent(base)
+        }
+        return nil
+    }
+
     /// The per-`dest` writer lock (left in place: unlinking a lock file races its next holder).
     static func lockURL(for dest: URL) -> URL {
         dest.appendingPathExtension("lock")
@@ -130,10 +164,72 @@ public enum Downloader {
         try? InstanceLock(at: lockURL(for: dest), busy: .machine("Already downloading."))
     }
 
+    /// Wait until nothing holds `dest`'s writer lock: a blocking `flock` on a detached thread,
+    /// woken by the holder's release (an event, not a poll). Takes the lock only to learn it was
+    /// free and lets go at once — the caller retries `download`. One thread per lock path,
+    /// however many callers wait on it. Cancelling returns at once; the thread drops the lock
+    /// as soon as it gets it (closing an fd blocked in `flock` would hang the closer).
+    package static func waitUntilUnlocked(_ dest: URL) async throws {
+        let path = lockURL(for: dest).path
+        let id = parked.withLock { p -> UInt64 in
+            p.nextID &+= 1
+            p.unregistered.insert(p.nextID)
+            return p.nextID
+        }
+        try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { (waiter: Waiter) in
+                let (cancelled, spawn) = parked.withLock { p -> (Bool, Bool) in
+                    // Already gone from `unregistered`: the cancel handler ran first.
+                    guard p.unregistered.remove(id) != nil else { return (true, false) }
+                    let spawn = p.waiters[path] == nil
+                    p.waiters[path, default: [:]][id] = waiter
+                    return (false, spawn)
+                }
+                if cancelled { waiter.resume(throwing: CancellationError()); return }
+                if spawn { Thread.detachNewThread { awaitRelease(path) } }
+            }
+        } onCancel: {
+            let waiter = parked.withLock { p -> Waiter? in
+                if p.unregistered.remove(id) != nil { return nil }
+                return p.waiters[path]?.removeValue(forKey: id)
+            }
+            waiter?.resume(throwing: CancellationError())
+        }
+    }
+
+    private typealias Waiter = CheckedContinuation<Void, Error>
+
+    /// Callers parked in `waitUntilUnlocked`, by lock path. An entry exists while its thread
+    /// is blocked in `flock`.
+    private struct Parked {
+        var nextID: UInt64 = 0
+        var unregistered: Set<UInt64> = []
+        var waiters: [String: [UInt64: Waiter]] = [:]
+    }
+    private static let parked = Locked(Parked())
+
+    /// The parked thread for `path`: block until the lock is free, then wake every waiter.
+    private static func awaitRelease(_ path: String) {
+        var failure: Error?
+        let fd = open(path, O_RDONLY | O_CREAT | O_CLOEXEC, 0o644)
+        if fd < 0 {
+            failure = Failure(message: "Download failed. Try again.")
+        } else {
+            var rc = flock(fd, LOCK_EX)
+            while rc != 0 && errno == EINTR { rc = flock(fd, LOCK_EX) }
+            if rc != 0 { failure = Failure(message: "Download failed. Try again.") }
+            close(fd) // releases the lock
+        }
+        let waiters = parked.withLock { $0.waiters.removeValue(forKey: path) } ?? [:]
+        for waiter in waiters.values {
+            if let failure { waiter.resume(throwing: failure) } else { waiter.resume() }
+        }
+    }
+
     private static func removePartial(for dest: URL) {
         let partial = partialURL(for: dest)
         try? FileManager.default.removeItem(at: partial)
-        try? FileManager.default.removeItem(at: partial.appendingPathExtension("validator"))
+        try? FileManager.default.removeItem(at: validatorURL(for: dest))
     }
 
     /// Synchronous bridge for callers already on a background thread (the updater's
@@ -163,16 +259,17 @@ public enum Downloader {
         private let partial: URL
         private let validatorURL: URL
         private let requestedOffset: UInt64
-        private let progress: (@Sendable (Double?) -> Void)?
+        private let progress: (@Sendable (DownloadProgress) -> Void)?
         private var handle: FileHandle?
         private var written: UInt64 = 0
         private var total: UInt64?
-        private var lastPercent = -1
+        private var throttle = PercentThrottle()
+        private var lastReport: UInt64 = 0
         private var failure: Error?
         private var restart = false
 
         init(partial: URL, validatorURL: URL, offset: UInt64,
-             progress: (@Sendable (Double?) -> Void)?) {
+             progress: (@Sendable (DownloadProgress) -> Void)?) {
             self.partial = partial
             self.validatorURL = validatorURL
             self.requestedOffset = offset
@@ -183,7 +280,8 @@ public enum Downloader {
                         didReceive response: URLResponse,
                         completionHandler: @escaping @Sendable (URLSession.ResponseDisposition) -> Void) {
             guard let http = response as? HTTPURLResponse else {
-                failure = Failure(message: "Download failed: not an HTTP response.")
+                Log.warn("download: \(partial.lastPathComponent): not an HTTP response")
+                failure = Failure(message: "Download failed. Try again.")
                 completionHandler(.cancel); return
             }
             let fm = FileManager.default
@@ -207,7 +305,8 @@ public enum Downloader {
                     // Full body (fresh start, or the server ignored/refused the range).
                     try? fm.removeItem(at: partial)
                     guard fm.createFile(atPath: partial.path, contents: nil) else {
-                        throw Failure(message: "Couldn't create \(partial.lastPathComponent).")
+                        Log.warn("download: couldn't create \(partial.path)")
+                        throw Failure(message: "Couldn't save the download.")
                     }
                     handle = try FileHandle(forWritingTo: partial)
                     written = 0
@@ -220,7 +319,9 @@ public enum Downloader {
                         try? validator.write(to: validatorURL, atomically: true, encoding: .utf8)
                     }
                 default:
-                    throw Failure(message: "Download failed: HTTP \(http.statusCode).")
+                    Log.warn("download: \(partial.lastPathComponent): HTTP \(http.statusCode)")
+                    throw Failure(message: http.statusCode >= 500
+                                  ? "Server error. Try again later." : "File not available.")
                 }
             } catch {
                 failure = error
@@ -253,36 +354,35 @@ public enum Downloader {
             }
             var outcome: Error? = failure ?? error
             if outcome == nil, let total, written != total {
-                outcome = Failure(message: "Download ended early (\(written) of \(total) bytes).")
+                outcome = Failure(message: "Download incomplete. Try again.")
             }
-            if outcome == nil, let handle {
-                do { try handle.synchronize() } catch { outcome = error }
-            } else if outcome == nil {
-                outcome = Failure(message: "Download failed: no data.")
+            if outcome == nil, handle == nil {
+                Log.warn("download: \(partial.lastPathComponent): no data")
+                outcome = Failure(message: "Download failed. Try again.")
             }
             try? handle?.close()
             handle = nil
             if let outcome {
                 continuation?.resume(throwing: (outcome as? Failure) ?? Failure(
                     message: (outcome as NSError).code == NSURLErrorCancelled
-                        ? "Download cancelled." : "Download failed: \(outcome.localizedDescription)"))
+                        ? "Download canceled." : "Download failed: \(outcome.localizedDescription)"))
             } else {
-                progress?(1)
+                total = written   // done: the last report is always 100 %
+                report(force: true)
                 continuation?.resume(returning: .done)
             }
             continuation = nil
         }
 
-        private func report() {
+        /// On a new whole percent, or ~0.3 s after the last report, whichever comes first.
+        private func report(force: Bool = false) {
             guard let progress else { return }
-            guard let total, total > 0 else {
-                if lastPercent != -2 { lastPercent = -2; progress(nil) }
-                return
-            }
-            let pct = Int(Double(written) / Double(total) * 100)
-            guard pct != lastPercent else { return }
-            lastPercent = pct
-            progress(min(1, Double(pct) / 100))
+            let update = DownloadProgress(written: Int64(written), total: total.map(Int64.init))
+            let newPercent = update.fraction.map { throttle.step($0) != nil } ?? false
+            let now = DispatchTime.now().uptimeNanoseconds
+            guard force || newPercent || now - lastReport >= 300_000_000 else { return }
+            lastReport = now
+            progress(update)
         }
     }
 }

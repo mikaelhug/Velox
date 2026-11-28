@@ -145,10 +145,7 @@ public struct Workspace: Codable, Sendable, Equatable, Identifiable {
     /// isolated, which the CLI is not.
     public var allocatedDescription: String {
         guard let bytes = allocatedBytes else { return "—" }
-        let f = ByteCountFormatter()
-        f.countStyle = .binary
-        f.allowsNonnumericFormatting = false   // "0 bytes", not "Zero KB"
-        return f.string(fromByteCount: bytes)
+        return Storage.formatBytes(bytes)
     }
 
     // MARK: - Names

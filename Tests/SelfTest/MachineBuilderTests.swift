@@ -25,6 +25,49 @@ import VeloxCore
     macBuilderTests(root)
     macInstallerTests(root)
     restoreBlockerTests()
+    lockProbeTests(root)
+}
+
+/// `InstanceLock.isHeld` is a side-effect-free probe, and `Downloader.waitUntilUnlocked` wakes
+/// on the holder's release and returns at once when cancelled.
+@MainActor private func lockProbeTests(_ root: URL) {
+    section("Lock probe + download wait")
+    let fm = FileManager.default
+    let url = root.appendingPathComponent("probe.lock")
+    check(!InstanceLock.isHeld(at: url), "missing lock file: not held")
+    check(!fm.fileExists(atPath: url.path), "the probe never creates the file")
+    var lock: InstanceLock? = try? InstanceLock(at: url)
+    check(lock != nil, "lock taken")
+    check(InstanceLock.isHeld(at: url), "held while the lock is held")
+    check((try? InstanceLock(at: url)) == nil, "probing left the lock exclusive")
+    lock?.release()
+    check(!InstanceLock.isHeld(at: url), "free after release")
+
+    let dest = root.appendingPathComponent("restore.ipsw")
+    nonisolated(unsafe) var held = Downloader.tryLock(for: dest)
+    check(held != nil, "download lock taken")
+    let woke = Locked<Bool?>(nil)
+    let sem = DispatchSemaphore(value: 0)
+    Task.detached { woke.value = (try? await Downloader.waitUntilUnlocked(dest)) != nil; sem.signal() }
+    check(sem.wait(timeout: .now() + 0.3) == .timedOut, "waits while the download lock is held")
+    held?.release(); held = nil
+    check(sem.wait(timeout: .now() + 5) == .success && woke.value == true, "wakes on release")
+
+    let busy = Downloader.tryLock(for: dest)
+    let task = Task.detached { try await Downloader.waitUntilUnlocked(dest) }
+    let cancelled = Locked<Bool?>(nil)
+    Task.detached {
+        do { try await task.value; cancelled.value = false } catch { cancelled.value = error is CancellationError }
+        sem.signal()
+    }
+    task.cancel()
+    check(sem.wait(timeout: .now() + 5) == .success && cancelled.value == true, "cancel returns at once")
+    busy?.release()
+    lock = nil
+
+    var spec = builderSpec(.linux)
+    spec.disks = [.init(sizeBytes: 8 << 30), .init(sizeBytes: 2 << 30)]
+    equal(spec.totalDiskBytes, 10 << 30, "totalDiskBytes sums the disks")
 }
 
 /// A restore must not silently drop a host-dependent device (SUMMARY 11): the share or
@@ -36,7 +79,7 @@ import VeloxCore
     spec.shares = [.init(path: "/Volumes/Gone/src")]
     equal(MachineConfigurationBuilder.restoreBlocker(spec, folderExists: { _ in false },
                                                      rosettaAvailable: { true }),
-          "Reconnect shared folder to resume.", "missing share folder blocks restore")
+          "Shared folder missing. Can't resume.", "missing share folder blocks restore")
     equal(MachineConfigurationBuilder.restoreBlocker(spec, folderExists: { _ in true },
                                                      rosettaAvailable: { false }),
           "Rosetta unavailable. Can't resume.", "Rosetta gone blocks restore")
@@ -128,11 +171,11 @@ private func diskAttachments(_ config: VZVirtualMachineConfiguration)
 
     // Before prepareForBoot there is no NVRAM: the builder never creates one.
     equal(message { _ = try MachineConfigurationBuilder.assemble(spec: spec, bundle: bundle, purpose: .boot) },
-          "Missing NVRAM. Start the VM to create it.", "no NVRAM ⇒ build fails, never creates it")
+          MachineConfigurationBuilder.firmwareMissingMessage, "no NVRAM ⇒ build fails, never creates it")
     do { try MachineConfigurationBuilder.prepareForBoot(spec: spec, bundle: bundle) }
     catch { check(false, "prepareForBoot creates the NVRAM: \(error)"); return }
     check(fm.fileExists(atPath: bundle.nvramURL.path), "prepareForBoot wrote Bundle/NVRAM")
-    equal(MachineConfigurationBuilder.secureBootEnabled(in: bundle), false, "Secure Boot off by default (S10)")
+    equal(BuilderProbes.secureBootEnabled(in: bundle), false, "Secure Boot off by default (S10)")
 
     let config: VZVirtualMachineConfiguration
     do { config = try MachineConfigurationBuilder.assemble(spec: spec, bundle: bundle, purpose: .boot) }
@@ -202,14 +245,14 @@ private func diskAttachments(_ config: VZVirtualMachineConfiguration)
     let a = try? MachineConfigurationBuilder.assemble(spec: spec, bundle: bundle, purpose: .boot)
     let b = try? MachineConfigurationBuilder.assemble(spec: spec, bundle: bundle, purpose: .boot)
     if let a, let b {
-        let sa = MachineConfigurationBuilder.hardwareSummary(a)
-        check(sa == MachineConfigurationBuilder.hardwareSummary(b), "two builds, identical hardware")
+        let sa = BuilderProbes.hardwareSummary(a)
+        check(sa == BuilderProbes.hardwareSummary(b), "two builds, identical hardware")
         check(sa.contains { $0.contains(spec.network.macAddress) }, "summary names the MAC")
     } else { check(false, "builds twice") }
     let reloaded = try? bundle.loadSpec()
     if let reloaded, let c = try? MachineConfigurationBuilder.assemble(spec: reloaded, bundle: bundle, purpose: .boot),
        let a {
-        check(MachineConfigurationBuilder.hardwareSummary(c) == MachineConfigurationBuilder.hardwareSummary(a),
+        check(BuilderProbes.hardwareSummary(c) == BuilderProbes.hardwareSummary(a),
               "spec reloaded from config.json builds the same hardware")
     } else { check(false, "reloaded spec builds") }
 
@@ -224,7 +267,7 @@ private func diskAttachments(_ config: VZVirtualMachineConfiguration)
     var noID = spec
     noID.identity.machineIdentifier = nil
     equal(message { _ = try MachineConfigurationBuilder.assemble(spec: noID, bundle: bundle, purpose: .boot) },
-          "Missing machine identity.", "no identifier ⇒ fails (the builder never mints)")
+          MachineConfigurationBuilder.damagedMessage, "no identifier ⇒ fails (the builder never mints)")
     var noMAC = spec
     noMAC.network.macAddress = ""
     equal(message { _ = try MachineConfigurationBuilder.assemble(spec: noMAC, bundle: bundle, purpose: .boot) },
@@ -293,9 +336,9 @@ private func diskAttachments(_ config: VZVirtualMachineConfiguration)
     }
     do { try MachineConfigurationBuilder.prepareForBoot(spec: spec, bundle: bundle) }
     catch { check(false, "Secure Boot enrolls: \(error)"); return }
-    equal(MachineConfigurationBuilder.secureBootEnabled(in: bundle), true,
+    equal(BuilderProbes.secureBootEnabled(in: bundle), true,
           "Secure Boot applied to the store before build (S10)")
-    let names = MachineConfigurationBuilder.enrolledCertificateNames(in: bundle)
+    let names = BuilderProbes.enrolledCertificateNames(in: bundle)
     check(names.contains { $0.contains("Microsoft") && $0.contains("2011") }
           && names.contains { $0.contains("Microsoft") && $0.contains("2023") },
           "default db: Microsoft UEFI CA 2011 + 2023 (\(names))")
@@ -304,8 +347,8 @@ private func diskAttachments(_ config: VZVirtualMachineConfiguration)
     equal(try? Data(contentsOf: bundle.nvramURL), before, "already enabled ⇒ NVRAM untouched")
     spec.secureBoot = false
     try? MachineConfigurationBuilder.prepareForBoot(spec: spec, bundle: bundle)
-    equal(MachineConfigurationBuilder.secureBootEnabled(in: bundle), false, "toggled off")
-    check(!MachineConfigurationBuilder.enrolledCertificateNames(in: bundle).isEmpty,
+    equal(BuilderProbes.secureBootEnabled(in: bundle), false, "toggled off")
+    check(!BuilderProbes.enrolledCertificateNames(in: bundle).isEmpty,
           "off keeps the keys (cheap on → off → on)")
     // macOS guests have no NVRAM to prepare.
     let mac = builderSpec(.macOS)
@@ -393,7 +436,7 @@ private func blockingHardwareModel() -> MacInstaller.RestoreImage? {
     equal(tags, [VZVirtioFileSystemDeviceConfiguration.macOSGuestAutomountTag], "shares automount in macOS")
     checkDurable(config, "macOS boot")
     if let again = try? MachineConfigurationBuilder.assemble(spec: prepared, bundle: bundle, purpose: .restore) {
-        check(MachineConfigurationBuilder.hardwareSummary(again) == MachineConfigurationBuilder.hardwareSummary(config),
+        check(BuilderProbes.hardwareSummary(again) == BuilderProbes.hardwareSummary(config),
               "macOS: restore config = boot config (no USB media either way)")
     }
 
@@ -466,5 +509,5 @@ private func blockingHardwareModel() -> MacInstaller.RestoreImage? {
 
     equal(MacInstaller.message(for: NSError(domain: VZErrorDomain, code: 6)),
           "Two macOS VMs already running.", "VZ code 6 from start() ⇒ the 2-VM limit (S7)")
-    equal(MacInstaller.message(for: NSError(domain: VZErrorDomain, code: 9)), "Install cancelled.", "cancel")
+    equal(MacInstaller.message(for: NSError(domain: VZErrorDomain, code: 9)), MacInstaller.canceledMessage, "cancel")
 }

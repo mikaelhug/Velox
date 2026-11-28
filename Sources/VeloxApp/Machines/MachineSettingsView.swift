@@ -6,11 +6,10 @@ import VeloxCore
 
 // MARK: - Window target
 
-/// One settings window per VM (`WindowGroup(id: MachineSettingsTarget.windowID,
+/// One settings window per VM (`WindowGroup(id: WindowID.machineSettings,
 /// for: MachineSettingsTarget.self) { MachineSettingsHost(target: $0.wrappedValue …) }`).
 /// Registered in `VeloxApp`; `machineSettingsOpener()` wires `openMachineSettings` to it.
 struct MachineSettingsTarget: Hashable, Codable, Sendable {
-    static let windowID = "machine-settings"
     let machineID: String
 }
 
@@ -30,30 +29,24 @@ struct MachineSettingsHost: View {
             }
         }
         .frame(minWidth: 680, minHeight: 460)
+        .onAppear { AppPresence.windowAppeared() }
         .task { await machines.loadIfNeeded() }
     }
 }
 
 extension View {
-    /// Supplies `openMachineSettings` (the window's and the table's Settings…) from this
-    /// scene's `openWindow`. One opener for every scene that shows VMs.
-    func machineSettingsOpener() -> some View { modifier(MachineSettingsOpener()) }
-}
-
-private struct MachineSettingsOpener: ViewModifier {
-    @Environment(\.openWindow) private var openWindow
-
-    func body(content: Content) -> some View {
-        let open = openWindow
-        return content.environment(\.openMachineSettings, OpenMachineSettingsAction { id, section in
+    /// Supplies `openMachineSettings` (the window's and the table's Settings…) through
+    /// `AppPresence`. One opener for every scene that shows VMs.
+    func machineSettingsOpener() -> some View {
+        environment(\.openMachineSettings, OpenMachineSettingsAction { id, section in
             if let section { MachineSettingsSectionRequest.shared.pending[id] = section }
-            open(id: MachineSettingsTarget.windowID, value: MachineSettingsTarget(machineID: id))
+            AppPresence.openMachineSettings(id: id)
         })
     }
 }
 
-/// A category the next open of a VM's settings should show ("Shared Folders" in the VM window
-/// opens Sharing). Not part of `MachineSettingsTarget`: that value is the window's identity, so
+/// A category the next open of a VM's settings should show ("Media Settings…" in the VM window
+/// opens Media). Not part of `MachineSettingsTarget`: that value is the window's identity, so
 /// a category in it would open a second settings window for the same VM. The settings view
 /// takes (and clears) its entry on appear and whenever a new one arrives for an open window.
 @MainActor @Observable
@@ -66,7 +59,6 @@ final class MachineSettingsSectionRequest {
 
 // MARK: - Categories
 
-/// Fusion-style sidebar.
 enum MachineSettingsCategory: String, CaseIterable, Identifiable {
     case general, processors, display, storage, media, network, sharing, sound, input, usb,
          startup, advanced
@@ -108,285 +100,6 @@ enum MachineSettingsCategory: String, CaseIterable, Identifiable {
     }
 }
 
-// MARK: - Model
-
-/// The settings window's draft of one VM's `config.json`.
-///
-/// Edits land in `draft`; **Apply** writes only the fields that differ from `baseline`
-/// (`merge`), through `MachineBundle.updateSpec` — never a whole in-memory spec, so a running
-/// session's own bookkeeping and a concurrent rename are never reverted. A change to the
-/// built hardware (`hardwareFingerprint` differs) also holds the bundle's run lock across the
-/// write — §11: never edit a VM that has its disks open — and discards a saved state only
-/// with the user's consent (the saved-state invariant). Disks are added and grown only by
-/// `MachineOperations` (§10); Time Machine too.
-@MainActor
-@Observable
-final class MachineSettingsModel {
-    let id: String
-    private(set) var baseline: MachineSpec?
-    var draft: MachineSpec?
-    private(set) var loadError: String?
-    /// Last failure, short (§13). Cleared by the next action.
-    var error: String?
-    private(set) var busy = false
-    private(set) var networks: [MachineNetwork] = []
-    /// The vmnet manifest could not be read (§11/§14: fail loudly). `networks` is then empty,
-    /// never a stale or substituted list. Short (§13); `networksErrorDetail` has the cause.
-    private(set) var networksError: String?
-    private(set) var networksErrorDetail: String?
-    private(set) var bridges: [BridgeInterface] = []
-    /// Allocated bytes per disk id.
-    private(set) var allocated: [String: Int64] = [:]
-    /// Install-media paths (on disk at the last load) that no longer exist. Checked off main.
-    private(set) var mediaMissing: Set<String> = []
-
-    init(id: String) { self.id = id }
-
-    var isDirty: Bool { draft != nil && draft != baseline }
-
-    /// The draft changes the built hardware (so it needs the VM off).
-    var hardwareDirty: Bool {
-        guard let baseline, let draft else { return false }
-        return MachineSpec.settingsChangeHardware(base: baseline, draft: draft)
-    }
-
-    /// Why Apply is refused, short. Nil when the draft is valid.
-    var draftProblem: String? {
-        guard let draft, isDirty else { return nil }
-        do { try draft.validate(); return nil }
-        catch { return VeloxError.describe(error) }
-    }
-
-    // MARK: Load
-
-    /// Read the spec, networks and disk usage off main. On appear and after each write.
-    func load(bundle: MachineBundle) async {
-        struct Loaded: Sendable {
-            let spec: MachineSpec
-            let networks: Result<[MachineNetwork], Error>
-            let bridges: [BridgeInterface]
-            let allocated: [String: Int64]
-            let mediaMissing: Set<String>
-        }
-        let result: Result<Loaded, Error> = await Task.detached(priority: .userInitiated) {
-            do {
-                let spec = try bundle.loadSpec()
-                let nets = Self.readNetworks()
-                var used: [String: Int64] = [:]
-                for disk in spec.disks {
-                    let url = bundle.diskURL(disk)
-                    let v = try? url.resourceValues(forKeys: [.totalFileAllocatedSizeKey])
-                    if let size = v?.totalFileAllocatedSize { used[disk.id] = Int64(size) }
-                }
-                var missing: Set<String> = []
-                if let media = spec.installMedia,
-                   !FileManager.default.fileExists(atPath: media.path) {
-                    missing.insert(media.path)
-                }
-                return .success(Loaded(spec: spec, networks: nets,
-                                       bridges: BridgedNetworking.interfaces(), allocated: used,
-                                       mediaMissing: missing))
-            } catch {
-                return .failure(error)
-            }
-        }.value
-        switch result {
-        case .success(let loaded):
-            loadError = nil
-            adoptNetworks(loaded.networks)
-            bridges = loaded.bridges
-            allocated = loaded.allocated
-            mediaMissing = loaded.mediaMissing
-            rebase(onto: loaded.spec)
-        case .failure(let error):
-            loadError = VeloxError.describe(error)
-        }
-    }
-
-    /// Read the vmnet manifest, keeping its error: a corrupt `networks.json` must not read
-    /// as "no networks" (the selected one would look deleted).
-    nonisolated private static func readNetworks() -> Result<[MachineNetwork], Error> {
-        Result { try MachineNetworkStore.load().networks }
-    }
-
-    private func adoptNetworks(_ result: Result<[MachineNetwork], Error>) {
-        switch result {
-        case .success(let all):
-            networks = all
-            networksError = nil
-            networksErrorDetail = nil
-        case .failure(let failure):
-            networks = []
-            networksError = "Network list unreadable."
-            networksErrorDetail = VeloxError.describe(failure)
-        }
-    }
-
-    /// Adopt a newer on-disk spec, keeping the user's unapplied edits on top of it.
-    func rebase(onto spec: MachineSpec) {
-        guard let baseline, let draft else {
-            self.baseline = spec
-            self.draft = spec
-            return
-        }
-        guard spec != baseline else { return }
-        var next = spec
-        next.mergeSettings(from: baseline, to: draft)
-        self.baseline = spec
-        self.draft = next
-    }
-
-    func revert() {
-        draft = baseline
-        error = nil
-    }
-
-    // MARK: Apply
-
-    /// Write the draft. `discardingSavedState`: the user confirmed the capability's text.
-    func apply(bundle: MachineBundle, discardingSavedState: Bool) async -> Bool {
-        guard let base = baseline, let draft, isDirty, !busy else { return false }
-        busy = true
-        error = nil
-        defer { busy = false }
-        let id = id
-        let result: Result<MachineSpec, Error> = await Task.detached(priority: .userInitiated) {
-            do {
-                return .success(try MachineOperations.editSpec(
-                    id: id, base: base, draft: draft, discardingSavedState: discardingSavedState))
-            } catch {
-                return .failure(error)
-            }
-        }.value
-        switch result {
-        case .success(let written):
-            self.baseline = written
-            self.draft = written
-            // Re-list networks (a vmnet change reserved an IP) and disk usage.
-            await load(bundle: bundle)
-            return true
-        case .failure(let failure):
-            self.error = VeloxError.describe(failure)
-            return false
-        }
-    }
-
-    // MARK: Disks, Time Machine, networks (immediate)
-
-    func addDisk(id: String, bundle: MachineBundle, sizeBytes: UInt64,
-                 bus: MachineSpec.DiskSpec.Bus, discardingSavedState: Bool) async -> Bool {
-        await run(bundle: bundle) {
-            _ = try MachineOperations.addDisk(id: id, sizeBytes: sizeBytes, bus: bus,
-                                              discardingSavedState: discardingSavedState)
-        }
-    }
-
-    func growDisk(id: String, bundle: MachineBundle, diskID: String, toBytes bytes: UInt64,
-                  discardingSavedState: Bool) async -> Bool {
-        await run(bundle: bundle) {
-            try MachineOperations.growDisk(id: id, diskID: diskID, toBytes: bytes,
-                                           discardingSavedState: discardingSavedState)
-        }
-    }
-
-    func setTimeMachineExcluded(id: String, bundle: MachineBundle, _ excluded: Bool) async {
-        _ = await run(bundle: bundle) { try MachineOperations.setTimeMachineExcluded(id: id, excluded) }
-    }
-
-    /// Create a vmnet network and select it in the draft (applied with the rest).
-    func createNetwork(name: String, mode: MachineNetwork.Mode) async -> Bool {
-        guard !busy else { return false }
-        busy = true
-        error = nil
-        defer { busy = false }
-        // Create and re-list off main: both read the manifest from disk.
-        let result: Result<(MachineNetwork, Result<[MachineNetwork], Error>), Error> =
-            await Task.detached {
-            do {
-                let network = try MachineNetworkStore.create(name: name, mode: mode)
-                return .success((network, Self.readNetworks()))
-            } catch {
-                return .failure(error)
-            }
-        }.value
-        switch result {
-        case .success(let (network, all)):
-            adoptNetworks(all)
-            draft?.network.mode = .vmnet
-            draft?.network.networkID = network.id
-            return true
-        case .failure(let failure):
-            error = VeloxError.describe(failure)
-            return false
-        }
-    }
-
-    /// Last network edit/delete failure, short (§13) — "Used by Box." and the like, straight
-    /// from `MachineNetworkStore`'s own checks. Cleared by the next network action.
-    var networkError: String?
-
-    /// Save the editor's fields (`MachineNetworkStore.update(id:…)`, field-wise: reservations
-    /// a VM made meanwhile are kept). A live network applies it once its VMs stop.
-    func updateNetwork(id: String, name: String, mode: MachineNetwork.Mode,
-                       forwards: [MachineNetwork.PortForward]) async -> Bool {
-        await networkOp {
-            try MachineNetworkStore.update(id: id, name: name, mode: mode, forwards: forwards)
-        }
-    }
-
-    /// Delete a network (`MachineNetworkStore.remove`: refused while a VM is on it).
-    func removeNetwork(id: String) async -> Bool {
-        await networkOp { try MachineNetworkStore.remove(id: id) }
-    }
-
-    /// Move an unreadable `networks.json` aside (kept, not deleted) and start an empty list.
-    /// User-initiated only; refused if the file reads correctly by now.
-    func resetNetworkList() async -> Bool {
-        await networkOp { _ = try MachineNetworkStore.quarantineCorruptManifest() }
-    }
-
-    /// One off-main network write, then a re-list (both read the manifest from disk).
-    private func networkOp(_ work: @escaping @Sendable () throws -> Void) async -> Bool {
-        guard !busy else { return false }
-        busy = true
-        networkError = nil
-        defer { busy = false }
-        let result: Result<Result<[MachineNetwork], Error>, Error> =
-            await Task.detached(priority: .userInitiated) {
-            do {
-                try work()
-                return .success(Self.readNetworks())
-            } catch {
-                return .failure(error)
-            }
-        }.value
-        switch result {
-        case .success(let all):
-            adoptNetworks(all)
-            return true
-        case .failure(let failure):
-            networkError = VeloxError.describe(failure)
-            return false
-        }
-    }
-
-    /// One off-main operation, then a reload of what it changed.
-    private func run(bundle: MachineBundle,
-                     _ work: @escaping @Sendable () throws -> Void) async -> Bool {
-        guard !busy else { return false }
-        busy = true
-        error = nil
-        let failure: String? = await Task.detached(priority: .userInitiated) {
-            do { try work(); return nil }
-            catch { return VeloxError.describe(error) }
-        }.value
-        busy = false
-        error = failure
-        await load(bundle: bundle)
-        return failure == nil
-    }
-}
-
 // MARK: - View
 
 /// The per-VM settings window. Boot-time fields lock while the VM is live
@@ -407,6 +120,10 @@ struct MachineSettingsView: View {
     @State private var addingShare = false
     @State private var choosingMedia = false
     @State private var rosettaInstalling = false
+    @State private var askingClose = false
+    @State private var confirmDetach: MachineUSBAttachments.Attached?
+    @State private var closeAfterApply = false
+    @State private var closeGuard = DirtyCloseGuard.Handle()
 
     init(session: MachineSession, controller: MachineController) {
         self.session = session
@@ -420,6 +137,25 @@ struct MachineSettingsView: View {
             case apply
             case addDisk(UInt64, MachineSpec.DiskSpec.Bus)
             case growDisk(String, UInt64)
+            case removeDisk(String)
+
+            var title: String {
+                switch self {
+                case .apply: return "Apply Changes?"
+                case .addDisk: return "Add Disk?"
+                case .growDisk: return "Grow Disk?"
+                case .removeDisk: return "Remove Disk?"
+                }
+            }
+
+            var verb: String {
+                switch self {
+                case .apply: return "Apply"
+                case .addDisk: return "Add"
+                case .growDisk: return "Grow"
+                case .removeDisk: return "Remove"
+                }
+            }
         }
         let id = UUID()
         let text: String
@@ -465,7 +201,20 @@ struct MachineSettingsView: View {
                 ProgressView()
             }
         }
-        .navigationTitle(session.name)
+        .background(DirtyCloseGuard(dirty: model.isDirty, handle: closeGuard) { askingClose = true })
+        .alert("Apply changes?", isPresented: $askingClose) {
+            Button("Apply") {
+                closeAfterApply = true
+                request(.apply)
+            }
+            .disabled(!canApply)
+            Button("Discard", role: .destructive) {
+                model.revert()
+                closeGuard.close()
+            }
+            Button("Cancel", role: .cancel) {}
+        }
+        .navigationTitle("\(session.name) — Settings")
         .navigationSubtitle(category.title)
         .onChange(of: MachineSettingsSectionRequest.shared.pending[session.id], initial: true) { _, requested in
             guard let requested else { return }
@@ -480,12 +229,15 @@ struct MachineSettingsView: View {
         .onChange(of: session.isLive) { _, live in
             if !live { Task { await model.load(bundle: session.bundle) } }
         }
-        .confirmationDialog(confirm?.text ?? "", isPresented: Binding(
-            get: { confirm != nil }, set: { if !$0 { confirm = nil } }), presenting: confirm) { pending in
-            Button("Continue", role: .destructive) { Task {
+        .confirmationDialog(confirm?.action.title ?? "", isPresented: Binding(
+            get: { confirm != nil }, set: { if !$0 { confirm = nil } }),
+            titleVisibility: .visible, presenting: confirm) { pending in
+            Button(pending.action.verb, role: .destructive) { Task {
                 await perform(pending.action, discardingSavedState: pending.discardsSavedState)
             } }
-            Button("Cancel", role: .cancel) {}
+            Button("Cancel", role: .cancel) { closeAfterApply = false }
+        } message: { pending in
+            Text(pending.text)
         }
         .sheet(item: $diskEditor) { editor in
             DiskEditorSheet(editor: editor, guest: session.guest) { bytes, bus in
@@ -524,7 +276,7 @@ struct MachineSettingsView: View {
             Text("The unreadable file is kept beside it.")
         }
         .sheet(isPresented: $addingNetwork) {
-            NewNetworkSheet(error: model.error, busy: model.busy) { name, mode in
+            NewNetworkSheet(error: model.networkError, busy: model.busy) { name, mode in
                 Task {
                     if await model.createNetwork(name: name, mode: mode) { addingNetwork = false }
                 }
@@ -540,8 +292,17 @@ struct MachineSettingsView: View {
             Task { await perform(action, discardingSavedState: false) }
             return
         }
-        guard hardware.isAllowed else { model.error = hardware.reason; return }
-        if let text = hardware.confirm {
+        guard hardware.isAllowed else {
+            model.error = hardware.reason
+            closeAfterApply = false
+            return
+        }
+        if case .removeDisk = action {
+            // Always asked; the capability's text (a saved-state discard) rides along.
+            let text = [Self.removeDiskConfirm, hardware.confirm].compactMap { $0 }.joined(separator: " ")
+            confirm = Pending(text: text, action: action,
+                              discardsSavedState: hardware.confirm != nil && session.state == .suspended)
+        } else if let text = hardware.confirm {
             confirm = Pending(text: text, action: action,
                               discardsSavedState: session.state == .suspended)
         } else {
@@ -555,64 +316,59 @@ struct MachineSettingsView: View {
         switch action {
         case .apply:
             ok = await model.apply(bundle: bundle, discardingSavedState: discardingSavedState)
+            if closeAfterApply {
+                closeAfterApply = false
+                if ok { closeGuard.close() }
+            }
         case .addDisk(let bytes, let bus):
-            ok = await model.addDisk(id: session.id, bundle: bundle, sizeBytes: bytes, bus: bus,
+            ok = await model.addDisk(bundle: bundle, sizeBytes: bytes, bus: bus,
                                      discardingSavedState: discardingSavedState)
         case .growDisk(let diskID, let bytes):
-            ok = await model.growDisk(id: session.id, bundle: bundle, diskID: diskID,
-                                      toBytes: bytes, discardingSavedState: discardingSavedState)
+            ok = await model.growDisk(bundle: bundle, diskID: diskID, toBytes: bytes,
+                                      discardingSavedState: discardingSavedState)
+        case .removeDisk(let diskID):
+            ok = await model.removeDisk(bundle: bundle, diskID: diskID,
+                                        discardingSavedState: discardingSavedState)
         }
         if ok { await controller.reload() }
     }
 
     // MARK: Chrome
 
-    /// PLAN CHANGE: the plan reused `RestartBanner` (made internal). It isn't: that banner is
-    /// bound to `EngineController`'s restart state, while this one reads
-    /// `MachineCapabilities.editHardware` and offers Shut Down. Same look, different source.
+    /// Driven by `editHardware`, offering Shut Down. The capability's own text (§13).
     @ViewBuilder private var lockBanner: some View {
         if !hardware.isAllowed {
-            HStack {
-                Image(systemName: "lock.fill").foregroundStyle(.orange)
-                // The capability's own text (§13): no string matching on it here.
-                Text(hardware.reason ?? "Locked.")
-                Spacer()
+            BannerView(text: hardware.reason ?? "Locked.", systemImage: "lock.fill", tint: .orange) {
                 if caps.shutDown.isAllowed {
                     Button("Shut Down") { Task { await session.shutDown() } }
                 }
             }
-            .padding(.horizontal, 20).padding(.vertical, 10)
-            .background(.bar)
-            .overlay(alignment: .bottom) { Divider() }
         }
+    }
+
+    private var canApply: Bool {
+        !model.busy && model.draftProblem == nil && !(model.hardwareDirty && !hardware.isAllowed)
     }
 
     @ViewBuilder private var applyBar: some View {
         if model.isDirty || model.error != nil {
-            HStack {
+            let status: (text: String, symbol: String, tint: Color) =
                 if let problem = model.draftProblem ?? model.error {
-                    Label(problem, systemImage: "exclamationmark.circle.fill")
-                        .foregroundStyle(.red).lineLimit(1)
+                    (problem, "exclamationmark.circle.fill", .red)
                 } else if model.hardwareDirty && !hardware.isAllowed {
-                    Text("Shut down to apply.").foregroundStyle(.secondary)
+                    ("Shut down to apply.", "lock.fill", .orange)
                 } else {
-                    Text("Unsaved changes.").foregroundStyle(.secondary)
+                    ("Unsaved changes.", "pencil.circle", .secondary)
                 }
-                Spacer()
+            BannerView(text: status.text, systemImage: status.symbol, tint: status.tint, edge: .bottom) {
                 if model.busy { ProgressView().controlSize(.small) }
                 if model.isDirty {
                     Button("Revert") { model.revert() }
-                        .keyboardShortcut(.cancelAction)
                     Button("Apply") { request(.apply) }
-                        .keyboardShortcut("s", modifiers: .command)
-                        .buttonStyle(.borderedProminent)
-                        .disabled(model.busy || model.draftProblem != nil
-                                  || (model.hardwareDirty && !hardware.isAllowed))
+                        .keyboardShortcut(.defaultAction)
+                        .disabled(!canApply)
                 }
             }
-            .padding(.horizontal, 20).padding(.vertical, 10)
-            .background(.bar)
-            .overlay(alignment: .top) { Divider() }
         }
     }
 
@@ -649,13 +405,12 @@ struct MachineSettingsView: View {
                 LabeledContent("OS", value: spec.wrappedValue.guest.displayName)
                 LabeledContent("Location") {
                     HStack {
-                        Text(session.bundle.url.deletingLastPathComponent().path)
+                        Text(Format.tildePath(session.bundle.url.deletingLastPathComponent()))
                             .lineLimit(1).truncationMode(.middle)
                             .foregroundStyle(.secondary)
                             .help(session.bundle.url.path)
-                        Button("Reveal") {
-                            NSWorkspace.shared.activateFileViewerSelecting([session.bundle.url])
-                        }
+                        Button("Show in Finder") { controller.revealInFinder(session.id) }
+                            .disabled(!session.bundleExists)
                     }
                 }
                 LabeledContent("Created",
@@ -764,14 +519,17 @@ struct MachineSettingsView: View {
                         HStack {
                             if isLinux {
                                 Picker("Bus", selection: busBinding(spec, disk.id)) {
-                                    Text("VirtIO").tag(MachineSpec.DiskSpec.Bus.virtio)
-                                    Text("NVMe").tag(MachineSpec.DiskSpec.Bus.nvme)
+                                    ForEach(MachineSpec.DiskSpec.Bus.allCases, id: \.self) { Text($0.displayName).tag($0) }
                                 }
                                 .labelsHidden().fixedSize()
                                 .disabled(locked)
                             }
                             Button("Grow…") { diskEditor = .grow(disk) }
                                 .disabled(locked || model.isDirty)
+                            if index > 0 {
+                                Button("Remove…") { request(.removeDisk(disk.id)) }
+                                    .disabled(locked || model.isDirty)
+                            }
                         }
                     } label: {
                         Text(index == 0 ? "Boot Disk" : "Disk \(index + 1)")
@@ -787,6 +545,8 @@ struct MachineSettingsView: View {
             }
         }
     }
+
+    static let removeDiskConfirm = "Moves the disk to the Trash."
 
     private func usage(_ disk: MachineSpec.DiskSpec) -> String {
         let size = Format.bytes(disk.sizeBytes)
@@ -817,7 +577,7 @@ struct MachineSettingsView: View {
                             .help(media.path)
                     }
                 } else {
-                    LabeledContent("ISO", value: "None")
+                    LabeledContent(isLinux ? "ISO" : "Restore Image", value: "None")
                 }
                 if isLinux {
                     HStack {
@@ -833,7 +593,7 @@ struct MachineSettingsView: View {
             }
         }
         .fileImporter(isPresented: $choosingMedia,
-                      allowedContentTypes: [UTType(filenameExtension: "iso") ?? .diskImage, .diskImage]) { result in
+                      allowedContentTypes: [.isoImage, .diskImage]) { result in
             if case .success(let url) = result {
                 spec.wrappedValue.installMedia = .init(path: url.path, kind: .iso, attached: true)
             }
@@ -881,7 +641,7 @@ struct MachineSettingsView: View {
         return Form {
             Section {
                 Picker("Connection", selection: nicBinding(spec)) {
-                    Text("NAT").tag(NIC.nat)
+                    Text(MachineSpec.NetworkSpec.Mode.nat.displayName).tag(NIC.nat)
                     if !model.networks.isEmpty {
                         Divider()
                         ForEach(model.networks) { network in
@@ -892,7 +652,7 @@ struct MachineSettingsView: View {
                         Text(model.networksError == nil ? "Missing Network" : "Unknown Network").tag(NIC.vmnet(net.networkID ?? ""))
                     }
                     Divider()
-                    Text("Bridged").tag(NIC.bridged).selectionDisabled(!bridged.isAllowed)
+                    Text(MachineSpec.NetworkSpec.Mode.bridged.displayName).tag(NIC.bridged).selectionDisabled(!bridged.isAllowed)
                 }
                 if net.mode == .bridged {
                     Picker("Interface", selection: spec.network.bridgeInterface) {
@@ -902,7 +662,10 @@ struct MachineSettingsView: View {
                         }
                     }
                 }
-                Button("New Network…") { addingNetwork = true }
+                Button("New Network…") {
+                    model.networkError = nil
+                    addingNetwork = true
+                }
             } footer: {
                 if let unreadable = model.networksError {
                     Text(unreadable).font(.caption).foregroundStyle(.red)
@@ -941,6 +704,7 @@ struct MachineSettingsView: View {
                                     deletingNetwork = network
                                 }
                                 .labelStyle(.iconOnly).buttonStyle(.borderless)
+                                .help("Delete")
                             }
                         } label: {
                             Text(network.name)
@@ -950,7 +714,7 @@ struct MachineSettingsView: View {
                 } header: {
                     Text("Networks")
                 } footer: {
-                    if let error = model.networkError, editingNetwork == nil {
+                    if let error = model.networkError, editingNetwork == nil, !addingNetwork {
                         Text(error).font(.caption).foregroundStyle(.red)
                     }
                 }
@@ -967,7 +731,10 @@ struct MachineSettingsView: View {
                     }
                 }
                 LabeledContent("IP Address") {
-                    Text(session.ipAddress ?? "—").monospaced().textSelection(.enabled)
+                    // Dimmed: an earlier boot's lease, not confirmed for this one.
+                    let address = session.address
+                    Text(address?.ip ?? "—").monospaced().textSelection(.enabled)
+                        .foregroundStyle(address?.isLive == false ? .tertiary : .secondary)
                 }
             }
         }
@@ -998,6 +765,7 @@ struct MachineSettingsView: View {
                             spec.wrappedValue.shares.removeAll { $0.path == share.path }
                         }
                         .labelStyle(.iconOnly).buttonStyle(.borderless)
+                        .help("Remove")
                     }
                 }
                 Button("Add Folder…") { addingShare = true }
@@ -1058,12 +826,13 @@ struct MachineSettingsView: View {
                 LabeledContent("Keyboard", value: isLinux ? "USB" : "Mac")
                 if isLinux {
                     Picker("Pointer", selection: spec.pointer) {
-                        Text("USB Pointer").tag(MachineSpec.PointingDevice.usbScreen)
-                        Text("Trackpad").tag(MachineSpec.PointingDevice.trackpad)
+                        ForEach(MachineSpec.PointingDevice.allCases, id: \.self) {
+                            Text($0.displayName).tag($0)
+                        }
                     }
                     .disabled(locked)
                 } else {
-                    LabeledContent("Pointer", value: "Trackpad")
+                    LabeledContent("Pointer", value: MachineSpec.PointingDevice.trackpad.displayName)
                 }
             } footer: {
                 if isLinux { caption("Trackpad needs a recent kernel.") }
@@ -1082,10 +851,8 @@ struct MachineSettingsView: View {
         let passthrough = USBPassthrough.availability
         let monitor = USBAccessoryMonitor.shared
         let store = MachineUSBAttachments.shared
-        let held = store.devices(on: session)
-        // A captured device may drop out of the host's list; keep its Detach reachable.
-        let missing = held.filter { entry in !monitor.devices.contains { $0.id == entry.accessoryID } }
-        let running = session.state == .running
+        let rows = store.rows(on: session, host: monitor.devices)
+        let gate = session.capabilities.hotPlug
         return Form {
             Section {
                 LabeledContent("Controller", value: "USB 3")
@@ -1093,52 +860,46 @@ struct MachineSettingsView: View {
             Section {
                 if let reason = passthrough.reason {
                     Text(reason).foregroundStyle(.secondary)
-                } else if monitor.devices.isEmpty && missing.isEmpty {
+                } else if !session.isLive {
+                    // The host's devices are watched only while there is a guest to attach to.
+                    Text("Not running.").foregroundStyle(.secondary)
+                } else if rows.isEmpty {
                     Text(monitor.lastError ?? "No devices.").foregroundStyle(.secondary)
                 } else {
-                    ForEach(monitor.devices) { device in
-                        usbRow(name: device.name, idString: device.descriptor.idString,
-                               entry: store.attachment(device.id, on: session),
-                               busy: store.isBusy(device.id, on: session), running: running) {
-                            Task { await store.attach(device, to: session) }
-                        }
-                    }
-                    ForEach(missing) { entry in
-                        usbRow(name: entry.name, idString: entry.idString, entry: entry,
-                               busy: store.isBusy(entry.accessoryID, on: session), running: running) {}
-                    }
+                    ForEach(rows) { row in usbRow(row, store: store, gate: gate) }
                 }
             } header: {
                 Text("Passthrough")
             } footer: {
                 if let error = store.error(for: session) {
                     Text(error).font(.caption).foregroundStyle(.red)
-                } else if passthrough.isAllowed, !running {
-                    caption("Start the VM to attach.")
+                } else if passthrough.isAllowed, session.isLive, let reason = gate.reason {
+                    caption(reason)
                 }
             }
         }
-        .onAppear { monitor.start() }
+        .retaining(monitor.gate, while: session.isLive)
+        .usbDetachConfirmation($confirmDetach, from: session)
     }
 
-    /// One host device: Attach while the VM runs, Detach while it holds the device.
-    private func usbRow(name: String, idString: String, entry: MachineUSBAttachments.Attached?,
-                        busy: Bool, running: Bool, attach: @escaping () -> Void) -> some View {
+    /// One device: Attach while the VM runs, Detach while it holds the device.
+    private func usbRow(_ row: MachineUSBAttachments.Row, store: MachineUSBAttachments,
+                        gate: MachineCapability) -> some View {
         LabeledContent {
             HStack {
-                Text(idString).monospaced().foregroundStyle(.secondary)
-                if busy {
+                Text(row.idString).monospaced().foregroundStyle(.secondary)
+                if store.isBusy(row.id, on: session) {
                     ProgressView().controlSize(.small)
-                } else if let entry {
-                    Button("Detach") {
-                        Task { await MachineUSBAttachments.shared.detach(entry, from: session) }
-                    }
-                } else {
-                    Button("Attach", action: attach).disabled(!running)
+                } else if let entry = row.attachment {
+                    Button("Detach…") { confirmDetach = entry }
+                } else if let device = row.device {
+                    Button("Attach") { Task { await store.attach(device, to: session) } }
+                        .disabled(!gate.isAllowed)
+                        .help(gate.reason ?? "Attach")
                 }
             }
         } label: {
-            Text(name)
+            Text(row.name)
         }
     }
 
@@ -1162,7 +923,8 @@ struct MachineSettingsView: View {
                     Button("Start in Recovery") {
                         Task { await session.start(recovery: true) }
                     }
-                    .disabled(session.state != .stopped || model.isDirty)
+                    .disabled(!caps.start.isAllowed || session.state == .suspended || model.isDirty)
+                    .help(caps.start.reason ?? "Start in Recovery")
                 } footer: {
                     caption(session.state == .suspended ? "Shut down first." : "Reinstall or repair macOS.")
                 }
@@ -1178,9 +940,9 @@ struct MachineSettingsView: View {
                 Section {
                     rosettaRow(spec)
                     Toggle("Nested Virtualization", isOn: spec.nestedVirtualization)
-                        .disabled(locked || !VZGenericPlatformConfiguration.isNestedVirtualizationSupported)
-                        .help(VZGenericPlatformConfiguration.isNestedVirtualizationSupported
-                              ? "KVM in the guest." : "Needs M3 or later.")
+                        .disabled(locked || !VMConfiguration.nestedVirtualizationSupported)
+                        .help(VMConfiguration.nestedVirtualizationSupported
+                              ? "KVM in the guest." : SettingsHint.nestedVirtualizationUnsupported)
                     Toggle("Secure Boot", isOn: spec.secureBoot).disabled(locked)
                     Toggle("Clipboard Sharing", isOn: spec.clipboard).disabled(locked)
                 } footer: {
@@ -1191,7 +953,7 @@ struct MachineSettingsView: View {
                 Toggle("Exclude from Time Machine", isOn: Binding(
                     get: { model.baseline?.timeMachineExcluded ?? true },
                     set: { value in
-                        Task { await model.setTimeMachineExcluded(id: session.id, bundle: session.bundle, value) }
+                        Task { await model.setTimeMachineExcluded(bundle: session.bundle, value) }
                     }))
                     .disabled(model.busy)
             }
@@ -1227,225 +989,71 @@ struct MachineSettingsView: View {
     }
 }
 
-// MARK: - Sheets
+// MARK: - Dirty close
 
-/// Add a disk, or grow one. Sizes in GB; growing never shrinks.
-private struct DiskEditorSheet: View {
-    let editor: MachineSettingsView.DiskEditor
-    let guest: MachineSpec.Guest
-    let done: (UInt64, MachineSpec.DiskSpec.Bus) -> Void
+/// Marks the window edited while `dirty` and turns its close into `ask` (Apply / Discard /
+/// Cancel). Wraps SwiftUI's own window delegate and forwards everything else to it.
+private struct DirtyCloseGuard: NSViewRepresentable {
+    let dirty: Bool
+    let handle: Handle
+    let ask: () -> Void
 
-    @Environment(\.dismiss) private var dismiss
-    @State private var gib: Int
-    @State private var bus: MachineSpec.DiskSpec.Bus = .virtio
-
-    private let range: ClosedRange<Int>
-
-    init(editor: MachineSettingsView.DiskEditor, guest: MachineSpec.Guest,
-         done: @escaping (UInt64, MachineSpec.DiskSpec.Bus) -> Void) {
-        self.editor = editor
-        self.guest = guest
-        self.done = done
-        switch editor {
-        case .add:
-            range = 1...2048
-            _gib = State(initialValue: 32)
-        case .grow(let disk):
-            let current = Int(disk.sizeBytes / MachineSpec.gib)
-            range = (current + 1)...max(current + 8, 2048)
-            _gib = State(initialValue: min(current + 16, max(current + 8, 2048)))
-        }
+    /// Closes the window without asking (after Apply or Discard).
+    @MainActor final class Handle {
+        fileprivate weak var window: NSWindow?
+        func close() { window?.close() }
     }
 
-    private var isAdd: Bool { if case .add = editor { return true } else { return false } }
+    func makeCoordinator() -> Coordinator { Coordinator() }
 
-    var body: some View {
-        VStack(alignment: .leading, spacing: 12) {
-            Text(isAdd ? "Add Disk" : "Grow Disk").font(.headline)
-            Form {
-                LabeledContent("Size") { IntSlider(value: $gib, range: range, unit: "GB") }
-                if isAdd && guest == .linux {
-                    Picker("Bus", selection: $bus) {
-                        Text("VirtIO").tag(MachineSpec.DiskSpec.Bus.virtio)
-                        Text("NVMe").tag(MachineSpec.DiskSpec.Bus.nvme)
-                    }
-                }
-            }
-            .formStyle(.grouped)
-            if !isAdd {
-                Text("Can't be undone.").font(.caption).foregroundStyle(.secondary)
-            }
-            HStack {
-                Spacer()
-                Button("Cancel") { dismiss() }.keyboardShortcut(.cancelAction)
-                Button(isAdd ? "Add" : "Grow") { done(UInt64(gib) * MachineSpec.gib, bus) }
-                    .keyboardShortcut(.defaultAction)
-                    .buttonStyle(.borderedProminent)
+    func makeNSView(context: Context) -> NSView { NSView() }
+
+    func updateNSView(_ view: NSView, context: Context) {
+        let coordinator = context.coordinator
+        coordinator.dirty = dirty
+        coordinator.ask = ask
+        DispatchQueue.main.async { coordinator.attach(view.window, handle: handle) }
+    }
+
+    static func dismantleNSView(_ view: NSView, coordinator: Coordinator) {
+        coordinator.detach()
+    }
+
+    @MainActor final class Coordinator: NSObject, NSWindowDelegate {
+        private weak var window: NSWindow?
+        /// SwiftUI's delegate. Strong: `NSWindow.delegate` is weak and we replaced it.
+        nonisolated(unsafe) private var inner: NSWindowDelegate?
+        var ask: (() -> Void)?
+        var dirty = false { didSet { window?.isDocumentEdited = dirty } }
+
+        func attach(_ window: NSWindow?, handle: Handle) {
+            guard let window else { return }
+            handle.window = window
+            self.window = window
+            window.isDocumentEdited = dirty
+            if window.delegate !== self {
+                inner = window.delegate
+                window.delegate = self
             }
         }
-        .padding(20)
-        .frame(width: 420)
-    }
-}
 
-/// A new vmnet network: name + Shared / Private.
-private struct NewNetworkSheet: View {
-    let error: String?
-    let busy: Bool
-    let create: (String, MachineNetwork.Mode) -> Void
-
-    @Environment(\.dismiss) private var dismiss
-    @State private var name = "VM Network"
-    @State private var mode: MachineNetwork.Mode = .shared
-
-    var body: some View {
-        VStack(alignment: .leading, spacing: 12) {
-            Text("New Network").font(.headline)
-            Form {
-                TextField("Name", text: $name)
-                Picker("Type", selection: $mode) {
-                    ForEach(MachineNetwork.Mode.allCases, id: \.self) { Text($0.displayName).tag($0) }
-                }
-                .pickerStyle(.segmented)
-            }
-            .formStyle(.grouped)
-            Text(mode == .shared ? "Internet, Mac and VMs." : "Mac and VMs only.")
-                .font(.caption).foregroundStyle(.secondary)
-            HStack {
-                if let error { Text(error).font(.caption).foregroundStyle(.red).lineLimit(2) }
-                Spacer()
-                Button("Cancel") { dismiss() }.keyboardShortcut(.cancelAction)
-                Button("Create") { create(MachineSpec.normalized(name), mode) }
-                    .keyboardShortcut(.defaultAction)
-                    .buttonStyle(.borderedProminent)
-                    .disabled(busy || MachineSpec.normalized(name).isEmpty)
-            }
+        func detach() {
+            guard let window, window.delegate === self else { return }
+            window.delegate = inner
+            window.isDocumentEdited = false
         }
-        .padding(20)
-        .frame(width: 380)
-    }
-}
 
-/// Edit a vmnet network: name, Shared / Private, port forwards. The subnet and reservations
-/// are shown, not edited (reservations follow the VMs; `MachineNetworkStore` keeps them).
-private struct NetworkEditorSheet: View {
-    let network: MachineNetwork
-    let error: String?
-    let busy: Bool
-    let save: (String, MachineNetwork.Mode, [MachineNetwork.PortForward]) -> Void
-
-    @Environment(\.dismiss) private var dismiss
-    @State private var name: String
-    @State private var mode: MachineNetwork.Mode
-    @State private var rows: [Row]
-    @State private var localError: String?
-
-    /// One editable forward. Ports as `Int?` so a cleared field is "invalid", not 0.
-    struct Row: Identifiable {
-        let id = UUID()
-        var proto: MachineNetwork.PortForward.Proto = .tcp
-        var hostPort: Int?
-        var guestIP: String
-        var guestPort: Int?
-    }
-
-    init(network: MachineNetwork, error: String?, busy: Bool,
-         save: @escaping (String, MachineNetwork.Mode, [MachineNetwork.PortForward]) -> Void) {
-        self.network = network
-        self.error = error
-        self.busy = busy
-        self.save = save
-        _name = State(initialValue: network.name)
-        _mode = State(initialValue: network.mode)
-        _rows = State(initialValue: network.forwards.map {
-            Row(proto: $0.proto, hostPort: Int($0.hostPort), guestIP: $0.guestIP, guestPort: Int($0.guestPort))
-        })
-    }
-
-    /// A new row targets the first reserved VM, else the first reservable address.
-    private var defaultGuestIP: String {
-        network.reservations.first?.ip ?? network.nextReservableIP()?.description ?? ""
-    }
-
-    private func forwards() -> [MachineNetwork.PortForward]? {
-        var out: [MachineNetwork.PortForward] = []
-        for row in rows {
-            guard let h = row.hostPort.flatMap({ UInt16(exactly: $0) }), h > 0,
-                  let g = row.guestPort.flatMap({ UInt16(exactly: $0) }), g > 0 else { return nil }
-            out.append(.init(proto: row.proto, hostPort: h,
-                             guestIP: row.guestIP.trimmingCharacters(in: .whitespaces), guestPort: g))
+        func windowShouldClose(_ sender: NSWindow) -> Bool {
+            if dirty { ask?(); return false }
+            return inner?.windowShouldClose?(sender) ?? true
         }
-        return out
-    }
 
-    var body: some View {
-        VStack(alignment: .leading, spacing: 12) {
-            Text("Edit Network").font(.headline)
-            Form {
-                Section {
-                    TextField("Name", text: $name)
-                    Picker("Type", selection: $mode) {
-                        ForEach(MachineNetwork.Mode.allCases, id: \.self) { Text($0.displayName).tag($0) }
-                    }
-                    .pickerStyle(.segmented)
-                    LabeledContent("Subnet", value: network.cidr)
-                } footer: {
-                    Text(mode == .shared ? "Internet, Mac and VMs." : "Mac and VMs only.")
-                        .font(.caption).foregroundStyle(.secondary)
-                }
-                Section {
-                    if rows.isEmpty {
-                        Text("No port forwards.").foregroundStyle(.secondary)
-                    }
-                    ForEach($rows) { $row in
-                        HStack {
-                            Picker("Protocol", selection: $row.proto) {
-                                Text("TCP").tag(MachineNetwork.PortForward.Proto.tcp)
-                                Text("UDP").tag(MachineNetwork.PortForward.Proto.udp)
-                            }
-                            .labelsHidden().fixedSize()
-                            TextField("Mac", value: $row.hostPort, format: .number.grouping(.never))
-                                .frame(width: 64)
-                            Image(systemName: "arrow.right").foregroundStyle(.secondary)
-                            TextField("VM IP", text: $row.guestIP).monospaced()
-                            TextField("Port", value: $row.guestPort, format: .number.grouping(.never))
-                                .frame(width: 64)
-                            Button("Remove", systemImage: "minus.circle") {
-                                rows.removeAll { $0.id == row.id }
-                            }
-                            .labelStyle(.iconOnly).buttonStyle(.borderless)
-                        }
-                        .textFieldStyle(.roundedBorder)
-                    }
-                    Button("Add Port Forward") {
-                        rows.append(Row(guestIP: defaultGuestIP))
-                    }
-                } header: {
-                    Text("Port Forwards")
-                } footer: {
-                    Text(rows.isEmpty ? "Applies after its VMs stop."
-                                      : "\(MachineNetwork.forwardExposureHint) Applies after its VMs stop.")
-                        .font(.caption).foregroundStyle(.secondary)
-                }
-            }
-            .formStyle(.grouped)
-            HStack {
-                if let message = localError ?? error {
-                    Text(message).font(.caption).foregroundStyle(.red).lineLimit(2)
-                }
-                Spacer()
-                Button("Cancel") { dismiss() }.keyboardShortcut(.cancelAction)
-                Button("Save") {
-                    guard let list = forwards() else { localError = "Invalid port."; return }
-                    localError = nil
-                    save(MachineSpec.normalized(name), mode, list)
-                }
-                .keyboardShortcut(.defaultAction)
-                .buttonStyle(.borderedProminent)
-                .disabled(busy || MachineSpec.normalized(name).isEmpty)
-            }
+        nonisolated override func responds(to aSelector: Selector!) -> Bool {
+            super.responds(to: aSelector) || (inner?.responds(to: aSelector) ?? false)
         }
-        .padding(20)
-        .frame(width: 520)
+
+        nonisolated override func forwardingTarget(for aSelector: Selector!) -> Any? {
+            inner?.responds(to: aSelector) == true ? inner : nil
+        }
     }
 }

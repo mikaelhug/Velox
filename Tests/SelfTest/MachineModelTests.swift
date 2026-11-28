@@ -43,7 +43,7 @@ private func smallSpec(_ name: String = "Test VM", guest: MachineSpec.Guest = .l
     check(ids.allSatisfy(ShortID.isValid), "ShortID.make yields 8 lowercase hex")
     check(Set(ids).count > 60, "ShortID.make is random")
     check(RemoteHost.newID().count == 8 && ShortID.isValid(RemoteHost.newID()), "RemoteHost id is a ShortID")
-    check(ShortID.isValid(MachineSpec.newID()), "MachineSpec id is a ShortID")
+    check(ShortID.isValid(MachineSpec.defaults(for: .linux).id), "MachineSpec id is a ShortID")
     for bad in ["", "abc", "0123456", "012345678", "ABCDEF01", "0123456g", "../../x", "01234\u{301}56"] {
         check(!ShortID.isValid(bad), "ShortID rejects \(bad.debugDescription)")
     }
@@ -78,8 +78,8 @@ private func smallSpec(_ name: String = "Test VM", guest: MachineSpec.Guest = .l
     check(!linux.display.autoResize, "Linux display resize is opt-in")
     check((try? linux.validate()) != nil, "Linux defaults validate")
 
-    check(MachineSpec.isValidID(linux.id), "id is 8 hex")
-    check(MachineSpec.isValidID(linux.disks[0].id), "disk id is 8 hex")
+    check(ShortID.isValid(linux.id), "id is 8 hex")
+    check(ShortID.isValid(linux.disks[0].id), "disk id is 8 hex")
     check(VMConfiguration.validMAC(linux.network.macAddress) != nil, "fresh MAC is locally administered unicast")
     check(linux.id != MachineSpec.defaults(for: .linux).id, "two defaults get different ids")
 
@@ -137,7 +137,7 @@ private func smallSpec(_ name: String = "Test VM", guest: MachineSpec.Guest = .l
         let got = throwsMessage { try s.validate() }
         check(got == message, "validate: \(message) (got \(got ?? "nil"))")
     }
-    rejects({ $0.name = "   " }, "Name is empty.")
+    rejects({ $0.name = "   " }, "Name can't be empty.")
     rejects({ $0.name = String(repeating: "x", count: 65) }, "Name is too long.")
     var slashed = smallSpec("a/b: c")
     check((try? slashed.validate()) != nil, "validate: / and : are fine in a name (file name is sanitized)")
@@ -179,10 +179,25 @@ private func smallSpec(_ name: String = "Test VM", guest: MachineSpec.Guest = .l
     equal(base.hardwareFingerprint, base.hardwareFingerprint, "fingerprint is deterministic")
     equal(base.hardwareFingerprint.count, 64, "fingerprint is SHA-256 hex")
     var cosmetic = base
-    cosmetic.name = "Renamed"; cosmetic.notes = "x"; cosmetic.icon = "star"
+    cosmetic.name = "Renamed"; cosmetic.notes = "x"
     cosmetic.capturesSystemKeys.toggle(); cosmetic.display.autoResize.toggle()
     cosmetic.timeMachineExcluded.toggle(); cosmetic.lastBooted = Date()
     equal(cosmetic.hardwareFingerprint, base.hardwareFingerprint, "name/notes/view settings don't change it")
+    // adoptViewFields copies exactly the fields the fingerprint ignores.
+    let viewEdits: [(String, (inout MachineSpec) -> Void)] = [
+        ("name", { $0.name = "Other" }), ("notes", { $0.notes = "n" }),
+        ("system keys", { $0.capturesSystemKeys.toggle() }),
+        ("auto-resize", { $0.display.autoResize.toggle() }),
+        ("Time Machine", { $0.timeMachineExcluded.toggle() }),
+    ]
+    for (what, edit) in viewEdits {
+        var source = base
+        edit(&source)
+        var adopted = base
+        adopted.adoptViewFields(from: source)
+        check(adopted == source, "adoptViewFields copies \(what)")
+        equal(adopted.hardwareFingerprint, base.hardwareFingerprint, "adopting \(what) keeps the hardware")
+    }
     let hardwareEdits: [(String, (inout MachineSpec) -> Void)] = [
         ("RAM", { $0.memoryBytes += 1 << 30 }),
         ("CPU", { $0.cpuCount += 1 }),
@@ -377,7 +392,7 @@ private func smallSpec(_ name: String = "Test VM", guest: MachineSpec.Guest = .l
               "…and no stray bundle is left")
 
         // Register: re-add semantics.
-        equal(throwsMessage { try MachineStore.register(bundleAt: bundleA.url) }, "Already in the list.",
+        equal(throwsMessage { try MachineStore.register(bundleAt: bundleA.url) }, MachineStore.alreadyListed,
               "re-adding a listed bundle is refused")
         check((try? MachineStore.register(bundleAt: other)) == nil, "a non-.veloxvm folder is refused")
 
@@ -431,12 +446,9 @@ private func smallSpec(_ name: String = "Test VM", guest: MachineSpec.Guest = .l
             equal(rows.last?.status, .notFound, "…flagged Not found")
             check(rows.first?.spec?.name == "Alpha", "the present one resolves")
             equal((try? MachineStore.load())?.machines.count, 2, "load never drops the row")
-            // A mutation still works with a Not-found row present.
-            check((try? MachineStore.move(id: b.id, to: 0)) != nil, "reorder with a missing bundle")
-            equal((try? MachineStore.load())?.machines.first?.id, b.id, "…moved to the top")
-            // Relocate the row to where it went.
+            // Relocate the row to where it went: a mutation works with a Not-found row present.
             check((try? MachineStore.updatePath(id: b.id, to: moved)) != nil, "updatePath to the moved bundle")
-            equal(MachineStore.listings((try? MachineStore.load()) ?? MachineManifest()).first?.spec?.id,
+            equal(MachineStore.listings((try? MachineStore.load()) ?? MachineManifest()).last?.spec?.id,
                   b.id, "…resolves again")
             check((try? MachineStore.updatePath(id: a.id, to: moved)) == nil,
                   "updatePath refuses a bundle of a different VM")
@@ -446,7 +458,7 @@ private func smallSpec(_ name: String = "Test VM", guest: MachineSpec.Guest = .l
                 try? fm.removeItem(at: moved.appendingPathComponent("config.json"))
                 try? data.write(to: moved.appendingPathComponent("config.json"))
                 let rows2 = MachineStore.listings((try? MachineStore.load()) ?? MachineManifest())
-                equal(rows2.first?.status, .mismatched(foundID: a.id), "a replaced bundle is flagged mismatched")
+                equal(rows2.last?.status, .mismatched(foundID: a.id), "a replaced bundle is flagged mismatched")
                 check(throwsMessage { if let t = try MachineStore.delete(id: b.id) { try? fm.removeItem(at: t) } }?
                       .contains("different VM") == true, "delete refuses a bundle of a different VM")
                 check(fm.fileExists(atPath: moved.path), "…the other VM's bundle stays put")
@@ -456,7 +468,7 @@ private func smallSpec(_ name: String = "Test VM", guest: MachineSpec.Guest = .l
             check(throwsMessage { if let t = try MachineStore.delete(id: b.id) { try? fm.removeItem(at: t) } } != nil,
                   "delete refuses an unreadable config")
             check(fm.fileExists(atPath: moved.path), "…and leaves it on disk")
-            if case .unreadable = MachineStore.listings((try? MachineStore.load()) ?? MachineManifest()).first?.status {
+            if case .unreadable = MachineStore.listings((try? MachineStore.load()) ?? MachineManifest()).last?.status {
                 check(true, "an unreadable config is flagged, not dropped")
             } else {
                 check(false, "an unreadable config is flagged, not dropped")
@@ -553,16 +565,29 @@ private func concurrentlyAppend(_ ids: [String]) {
         equal(caps(s).resume.isAllowed, s == .paused, "resume in \(s)")
     }
     // Force stop: live and not mid-save; always confirmed.
-    let forceOK: Set<S> = [.running, .paused, .starting, .stopping, .installing]
+    let forceOK: Set<S> = [.running, .paused, .starting, .stopping, .restoring, .installing]
     for s in S.allCases {
         equal(caps(s).forceStop.isAllowed, forceOK.contains(s), "force stop in \(s)")
         if forceOK.contains(s) { check(caps(s).forceStop.confirm != nil, "force stop confirms in \(s)") }
     }
+    equal(caps(.restoring).forceStop.confirm, "Cancels the resume.", "force stop while restoring cancels it")
+    equal(MachineCapabilities(state: .restoring, restoringStarts: false).forceStop.reason, "Resuming.",
+          "a powered-off revert's file swap has no VM to force stop")
+    equal(caps(.installing).forceStop.confirm, MachineCapabilities.installStopConfirm, "force stop while installing cancels it")
+    equal(caps(.saving).forceStop.reason, "Saving.", "no force stop mid-save")
+    // A busy VM says what it is busy with.
+    let busyReasons: [S: String] = [.starting: "Starting.", .stopping: "Shutting down.", .saving: "Saving.",
+                                    .restoring: "Resuming.", .installing: "Installing."]
+    for (s, reason) in busyReasons { equal(caps(s).start.reason, reason, "start blocked while \(s) names it") }
+    equal(caps(.suspended).duplicate.reason, "Resume and shut down first.", "suspended: resume, then shut down")
     // Suspend: running/paused and save/restore supported.
     check(caps(.running).suspend.isAllowed && caps(.paused).suspend.isAllowed, "suspend when running or paused")
     let blocked = caps(.running, blocker: "USB")
     check(!blocked.suspend.isAllowed, "suspend blocked by an unsupported device")
     equal(blocked.suspend.reason, "Not supported with USB.", "…naming the setting")
+    let captured = caps(.running, blocker: MachineCapabilities.passthroughBlocker)
+    equal(captured.suspend.reason, MachineCapabilities.passthroughRefusal, "a captured USB device: detach first")
+    equal(captured.checkpointKind, .diskOnly, "…but a disk checkpoint is still allowed")
     check(!caps(.stopped).suspend.isAllowed && !caps(.saving).suspend.isAllowed, "no suspend when off or saving")
     // Checkpoint kinds.
     equal(caps(.stopped).checkpointKind, .poweredOff, "stopped → powered-off checkpoint")
@@ -573,8 +598,11 @@ private func concurrentlyAppend(_ ids: [String]) {
     for s in [S.starting, .stopping, .saving, .restoring, .installing] {
         check(!caps(s).checkpoint.isAllowed && caps(s).checkpointKind == nil, "no checkpoint while \(s)")
     }
-    equal(caps(.stopped, clone: false).checkpoint.reason, "Volume can't clone.", "no clonefile → no checkpoint")
+    equal(caps(.stopped, clone: false).checkpoint.reason, MachineSnapshots.cloneUnsupportedReason, "no clonefile → no checkpoint")
     check(caps(.stopped, clone: false).checkpointKind == nil, "…and no kind")
+    let uninstalled = MachineCapabilities(state: .stopped, installed: false)
+    equal(uninstalled.checkpoint.reason, "Not installed.", "no checkpoint of a VM with nothing installed")
+    check(uninstalled.checkpointKind == nil, "…and no kind")
     // Revert.
     equal(caps(.stopped, checkpoints: 0).revert.reason, "No checkpoints.", "revert needs a checkpoint")
     check(!caps(.stopped, clone: false).revert.isAllowed, "revert needs clonefile")
@@ -587,7 +615,7 @@ private func concurrentlyAppend(_ ids: [String]) {
     // Edit hardware: off only; suspended discards the saved state, with a confirm (S2).
     check(caps(.stopped).editHardware == .allowed, "edit hardware when stopped")
     equal(MachineCapabilities(state: .stopped, checkpointCount: 2, liveCheckpointCount: 1).editHardware.confirm,
-          "Live checkpoints may cold boot.", "edit with live checkpoints warns (S2b)")
+          "Checkpoints will restart, not resume.", "edit with live checkpoints warns (S2b)")
     equal(caps(.suspended).editHardware.confirm, "Discards the suspended state.", "edit while suspended confirms")
     for s in [S.running, .paused] { equal(caps(s).editHardware.reason, "Shut down first.", "no edits while \(s)") }
     // Duplicate: stopped only (S7).
@@ -611,11 +639,49 @@ private func concurrentlyAppend(_ ids: [String]) {
           && !elsewhere.editHardware.isAllowed && !elsewhere.removeFromList.isAllowed,
           "locked elsewhere: every operation blocked")
     equal(elsewhere.delete.reason, "In use by another app.", "…with a reason")
+    check(!elsewhere.manageCheckpoints.isAllowed && !elsewhere.hotPlug.isAllowed,
+          "locked elsewhere: no checkpoint edits or hot-plug")
+    check(!nf.manageCheckpoints.isAllowed && !nf.hotPlug.isAllowed, "Not found: no checkpoint edits or hot-plug")
+    // Checkpoint rename/delete never touch the live disks; hot-plug is Shut Down's gate.
+    for s in S.allCases {
+        check(caps(s).manageCheckpoints.isAllowed, "checkpoint edits in \(s)")
+        equal(caps(s).hotPlug, caps(s).shutDown, "hot-plug follows Shut Down in \(s)")
+    }
+    // A checkpoint, revert, rename or delete in flight: nothing that touches the bundle starts.
+    for s in [S.stopped, .suspended, .running] {
+        let b = MachineCapabilities(state: s, checkpointCount: 1, snapshotBusy: "Reverting…")
+        for cap in [b.start, b.suspend, b.checkpoint, b.revert, b.manageCheckpoints, b.editHardware,
+                    b.rename, b.duplicate, b.move, b.delete] {
+            equal(cap.reason, "Reverting…", "snapshot busy blocks in \(s), with its label")
+        }
+        check(b.editSettings.isAllowed, "snapshot busy keeps view settings in \(s)")
+        check(b.checkpointKind == nil, "snapshot busy: no checkpoint kind in \(s)")
+    }
+    let busyRunning = MachineCapabilities(state: .running, snapshotBusy: "Saving…")
+    check(busyRunning.shutDown.isAllowed && busyRunning.forceStop.isAllowed,
+          "snapshot busy keeps Shut Down and Force Stop")
+    equal(MachineCapabilities(state: .stopped, installed: false, snapshotBusy: "Saving…").install.reason,
+          "Saving…", "snapshot busy blocks install")
+    // Settings, rename, move.
+    for s in S.allCases {
+        check(caps(s).editSettings.isAllowed && caps(s).rename.isAllowed, "settings and rename in \(s)")
+        equal(caps(s).move.isAllowed, s == .stopped || s == .suspended, "move in \(s)")
+    }
+    // A Duplicate or Move in flight blocks everything that touches the bundle, with its name.
+    let copying = MachineCapabilities(state: .stopped, checkpointCount: 1, fileJob: "Copying…")
+    for cap in [copying.start, copying.checkpoint, copying.revert, copying.editHardware, copying.editSettings,
+                copying.manageCheckpoints, copying.rename, copying.duplicate, copying.move, copying.delete, copying.removeFromList] {
+        equal(cap.reason, "Copying…", "a file job blocks the bundle")
+    }
+    let closed = MachineCapabilities(state: .stopped, fileJobsOpen: false)
+    check(!closed.duplicate.isAllowed && !closed.move.isAllowed, "no Duplicate or Move while quitting or updating")
+    check(closed.start.isAllowed && closed.delete.isAllowed, "…the rest stays")
     // Every blocked capability carries a short reason (§13).
     for s in S.allCases {
         let c = caps(s, checkpoints: 0)
         for cap in [c.start, c.shutDown, c.forceStop, c.pause, c.resume, c.suspend, c.checkpoint,
-                    c.revert, c.editHardware, c.duplicate, c.delete, c.removeFromList] where !cap.isAllowed {
+                    c.revert, c.editHardware, c.editSettings, c.rename, c.duplicate, c.move, c.delete,
+                    c.removeFromList] where !cap.isAllowed {
             check((1...40).contains((cap.reason ?? "").count), "blocked in \(s) has a short reason: \(cap.reason ?? "nil")")
         }
     }

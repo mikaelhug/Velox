@@ -17,103 +17,83 @@ enum MenuBarTab: String, CaseIterable {
 }
 
 /// The panel's VMs tab: one row per Velox VM — status dot, name, uptime, CPU/RAM — with
-/// Open / Start / Stop. Everything comes from `MachineController`; nothing here acts on a VM
-/// itself (§10).
+/// Open / Start / Suspend / Shut Down inline, the rest in its context menu. Everything comes
+/// from `MachineController`; nothing here acts on a VM itself (§10).
 ///
 /// Costs nothing while the panel is closed: the list loads on first show (`loadIfNeeded`, the
 /// controller's `init` reads nothing) and the stats sampler is retained only while this tab is
-/// on screen — its visible-only measurement (§8).
+/// on screen with a VM running — its visible-only measurement (§8).
 struct MenuBarMachinesTab: View {
     @Environment(MachineController.self) private var machines
-
-    private static let maxRows = 7
-
-    /// Saved-state flags for rows with no session yet, stat'ed off main once per list change —
-    /// never from a row's body (a relocated bundle may sit on a slow volume).
-    @State private var savedState: [String: Bool] = [:]
 
     var body: some View {
         content
             .task { await machines.loadIfNeeded() }
-            .task(id: machines.listings) { await loadSavedState(machines.listings) }
-            .retaining(machines.sampler)
-    }
-
-    private func loadSavedState(_ listings: [MachineListing]) async {
-        let bundles = listings.map { ($0.id, $0.bundle) }
-        let flags = await Task.detached(priority: .utility) {
-            Dictionary(bundles.map { ($0.0, $0.1.hasSavedState) }, uniquingKeysWith: { a, _ in a })
-        }.value
-        if !Task.isCancelled, flags != savedState { savedState = flags }
+            .retaining(machines.sampler.retainer(.veloxMachines), while: machines.runningCount > 0)
     }
 
     @ViewBuilder
     private var content: some View {
         let listings = machines.listings.filter { $0.spec != nil }
         if machines.manifestError != nil {
-            note("Can't read VM list")
+            MenuBarNote("Can't read VM list")
+            Button("Open Dashboard") { SidebarSelectionRequest.open(.machines) }
+                .controlSize(.small)
+                .frame(maxWidth: .infinity)
         } else if !machines.hasLoaded {
             ProgressView().controlSize(.small)
                 .frame(maxWidth: .infinity)
                 .padding(.vertical, 2)
         } else if listings.isEmpty {
-            note("No virtual machines")
+            MenuBarNote("No virtual machines")
+            // The File menu's New VM…: the dashboard hosts the sheet.
+            Button("New VM…") {
+                AppPresence.openDashboard()
+                machines.beginNew()
+            }
+            .controlSize(.small)
+            .frame(maxWidth: .infinity)
         } else {
             // Existing sessions only: a row for a VM nobody touched yet takes its state from
-            // `savedState`, so opening the panel never builds a session per VM. The session
-            // table itself isn't observed; `runningCount` is, and it moves on every start/stop
-            // made anywhere (window, CLI document, quit path), so a new session shows up here.
-            let _ = machines.runningCount
-            let sessions = Dictionary(machines.sessions.map { ($0.id, $0) },
-                                      uniquingKeysWith: { a, _ in a })
-            let rows = VStack(alignment: .leading, spacing: 7) {
+            // `hasSavedState`, so opening the panel never builds a session per VM.
+            MenuBarRows(count: listings.count) {
                 ForEach(listings) { listing in
-                    MachineQuickRow(listing: listing, session: sessions[listing.id],
-                                    hasSavedState: savedState[listing.id] ?? false)
+                    MachineQuickRow(listing: listing, current: machines.existingSession(listing.id),
+                                    hasSavedState: machines.hasSavedState(listing.id))
                 }
             }
-            if listings.count <= Self.maxRows {
-                rows
-            } else {
-                ScrollView { rows }.frame(height: 280)
-            }
+            Button("Open Virtual Machines") { SidebarSelectionRequest.open(.machines) }
+                .buttonStyle(.link).font(.caption)
         }
-    }
-
-    private func note(_ text: String) -> some View {
-        Text(text)
-            .font(.caption).foregroundStyle(.secondary)
-            .padding(.vertical, 2)
-            .padding(.horizontal, 24)
     }
 }
 
 /// One Velox VM in the panel, sized like `ContainerQuickRow`.
 private struct MachineQuickRow: View {
     @Environment(MachineController.self) private var machines
+    @Environment(\.openMachineSettings) private var openSettings
 
     let listing: MachineListing
-    let session: MachineSession?
+    /// The VM's session, if one exists.
+    let current: MachineSession?
     let hasSavedState: Bool
-
-    /// The session this row's own Start created. Held here so the row observes it (state,
-    /// error) from the first click, before `runningCount` moves — or if the start fails and
-    /// it never does.
-    @State private var started: MachineSession?
-
-    private var current: MachineSession? { session ?? started }
 
     private var state: MachineRunState {
         current?.state ?? (hasSavedState ? .suspended : .stopped)
     }
 
-    private var name: String { current?.name ?? listing.spec?.name ?? listing.id }
+    private var name: String { current?.name ?? listing.displayName }
+
+    /// The one VM status mapping (§10), the table's and the window's too.
+    private var status: MachineStatus {
+        MachineStatus.vm(listing, current, suspended: hasSavedState)
+    }
 
     var body: some View {
         HStack(alignment: .firstTextBaseline, spacing: 6) {
-            Circle().fill(state.dotColor)
+            Circle().fill(status.tint)
                 .frame(width: 6, height: 6)
-                .help(state.label)
+                .help(status.help ?? status.text)
             VStack(alignment: .leading, spacing: 1) {
                 Button { machines.openWindow(listing.id) } label: {
                     Text(name)
@@ -131,17 +111,24 @@ private struct MachineQuickRow: View {
             Spacer(minLength: 8)
             controls
         }
-        .contextMenu { if let session = current { menu(session) } }
+        .contextMenu { menu }
     }
 
-    /// Secondary actions; the sheet lives in the VM's window.
+    /// Secondary actions; Force Stop's confirmation lives in the VM's window.
     @ViewBuilder
-    private func menu(_ session: MachineSession) -> some View {
-        let caps = session.capabilities
-        Button("Suspend") { Task { await session.suspend() } }
-            .disabled(!caps.suspend.isAllowed)
-        Button("Take Checkpoint") { Task { await session.takeCheckpoint() } }
-            .disabled(!caps.checkpoint.isAllowed)
+    private var menu: some View {
+        Button("Settings…") { openSettings?(listing.id) }
+        if let session = current {
+            let caps = session.capabilities
+            if session.shutdownOverdue {
+                Button("Force Stop…") { machines.openWindow(listing.id) }
+            } else if state == .running {
+                Button("Restart") { Task { await session.restart() } }
+                    .disabled(!caps.shutDown.isAllowed)
+            }
+            Button("Take Checkpoint") { Task { await session.takeCheckpoint() } }
+                .disabled(!caps.checkpoint.isAllowed)
+        }
     }
 
     @ViewBuilder
@@ -151,24 +138,28 @@ private struct MachineQuickRow: View {
                 .foregroundStyle(.red)
                 .truncationMode(.tail)
                 .help(error)
+        } else if status.busy || current?.shutdownRequested == true {
+            Text(status.text)
         } else if let session = current, session.isLive, let since = session.startedAt {
             HStack(spacing: 0) {
                 UptimeLabel(since: since)
                 if let usage = machines.usage(listing.id) {
                     // Verbatim: Int interpolation in a Text literal is locale-formatted.
-                    Text(verbatim: " · \(Int(usage.cpuPercent))% · \(Format.bytes(usage.memoryBytes))")
+                    Text(verbatim: " · \(Format.cpu(usage.cpuPercent)) · \(Format.bytes(usage.memoryBytes))")
                 }
             }
         } else {
-            Text(state.label)
+            Text(status.text)
         }
     }
 
     @ViewBuilder
     private var controls: some View {
         HStack(spacing: 8) {
-            Button { machines.openWindow(listing.id) } label: { Image(systemName: "macwindow") }
-                .help("Open")
+            Button { machines.openWindow(listing.id) } label: {
+                Label("Open", systemImage: "macwindow").labelStyle(.iconOnly)
+            }
+            .help("Open")
             powerButton
         }
         .buttonStyle(.plain).foregroundStyle(.secondary)
@@ -181,40 +172,39 @@ private struct MachineQuickRow: View {
         switch state {
         case .stopped where needsInstall:   // never suspended: nothing has run
             Menu {
-                Button("Latest") { install(chooseFile: false) }
-                Button("Choose IPSW…") { install(chooseFile: true) }
-            } label: { Image(systemName: "arrow.down.circle") }
+                MachineInstallItems(capability: caps?.install ?? .allowed) {
+                    machines.installMacOS(listing.id, chooseFile: $0)
+                }
+            } label: { Label("Install macOS", systemImage: "arrow.down.circle").labelStyle(.iconOnly) }
                 .menuStyle(.button).menuIndicator(.hidden).fixedSize()
                 .help("Install macOS")
-        case .stopped, .suspended:
-            Button(action: start) { Image(systemName: "play.fill") }
-                .help(state == .suspended ? "Resume" : "Start")
-                .disabled(caps.map { !$0.start.isAllowed } ?? false)
-        case .paused:
-            Button { Task { await session?.resume() } } label: { Image(systemName: "play.fill") }
-                .help("Resume")
-                .disabled(!(caps?.resume.isAllowed ?? false))
+        case .stopped, .suspended, .paused:
+            let title = state == .stopped ? "Start" : "Resume"
+            Button(action: start) { Label(title, systemImage: "play.fill").labelStyle(.iconOnly) }
+                .help(session?.startHelp ?? title)
+                .disabled(caps.map { state == .paused ? !$0.resume.isAllowed : !$0.start.isAllowed } ?? false)
         case .running:
             if session?.shutdownOverdue == true {
                 // Force Stop asks first; that confirmation lives in the VM's window.
                 Button { machines.openWindow(listing.id) } label: {
-                    Image(systemName: "exclamationmark.triangle.fill")
+                    Label("Force Stop", systemImage: "exclamationmark.triangle.fill").labelStyle(.iconOnly)
                 }
                 .foregroundStyle(.orange)
                 .help("Not responding. Open to force stop.")
             } else {
-                Button { Task { await session?.suspend() } } label: { Image(systemName: "moon.fill") }
-                    .help(caps?.suspend.reason ?? "Suspend")
-                    .disabled(!(caps?.suspend.isAllowed ?? false))
-                Button { Task { await session?.restart() } } label: { Image(systemName: "arrow.clockwise") }
-                    .help("Restart")
-                    .disabled(!(caps?.shutDown.isAllowed ?? false))
-                Button { Task { await session?.shutDown() } } label: { Image(systemName: "stop.fill") }
-                    .help(listing.spec?.guest == .macOS ? "Shut Down" : "Stop")
-                    .disabled(!(caps?.shutDown.isAllowed ?? false))
+                Button { Task { await session?.suspend() } } label: {
+                    Label("Suspend", systemImage: "moon.fill").labelStyle(.iconOnly)
+                }
+                .help(caps?.suspend.reason ?? "Suspend")
+                .disabled(!(caps?.suspend.isAllowed ?? false))
+                Button { Task { await session?.shutDown() } } label: {
+                    Label("Shut Down", systemImage: "power").labelStyle(.iconOnly)
+                }
+                .help(caps?.shutDown.reason ?? "Shut Down")
+                .disabled(!(caps?.shutDown.isAllowed ?? false))
             }
         case .starting, .stopping, .saving, .restoring, .installing:
-            ProgressView().controlSize(.mini)
+            ProgressView().controlSize(.mini).accessibilityLabel(status.text)
         }
     }
 
@@ -225,42 +215,7 @@ private struct MachineQuickRow: View {
         return listing.spec.map { !$0.isInstalled } ?? false
     }
 
-    /// `MachineController.installMacOS`, observing the session it uses (like `start`).
-    private func install(chooseFile: Bool) {
-        if let session = machines.installMacOS(listing.id, chooseFile: chooseFile) { started = session }
-    }
-
-    /// `MachineController.start`, with the session taken first so this row observes it
-    /// before the boot begins (the controller returns that same session).
     private func start() {
-        guard let session = current ?? machines.session(listing.id) else { return }
-        started = session
-        let id = listing.id
-        Task { await machines.start(id) }
-    }
-}
-
-private extension MachineRunState {
-    var label: String {
-        switch self {
-        case .stopped: return "Stopped"
-        case .suspended: return "Suspended"
-        case .starting: return "Starting"
-        case .running: return "Running"
-        case .paused: return "Paused"
-        case .stopping: return "Stopping"
-        case .saving: return "Saving"
-        case .restoring: return "Restoring"
-        case .installing: return "Installing"
-        }
-    }
-
-    var dotColor: Color {
-        switch self {
-        case .running: return .green
-        case .paused, .suspended: return .indigo
-        case .starting, .stopping, .saving, .restoring, .installing: return .yellow
-        case .stopped: return .secondary.opacity(0.5)
-        }
+        machines.session(listing.id)?.startOrResume()
     }
 }

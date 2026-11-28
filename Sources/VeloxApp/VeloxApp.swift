@@ -9,17 +9,12 @@ enum WindowID {
     /// One window per VM, keyed by `MachineWindowTarget`.
     static let machine = "machine"
     /// One settings window per VM, keyed by `MachineSettingsTarget`.
-    static let machineSettings = MachineSettingsTarget.windowID
+    static let machineSettings = "machine-settings"
 }
 
-/// The Velox desktop app: a menu-bar engine controller plus a dashboard window
-/// and a settings window. The engine runs in-process, so this single app both
-/// hosts the VM and renders its Docker resources.
-/// The single place the engine — and every running VM — is settled on the way out. ⌘Q,
-/// "Quit" from the Dock menu, the menu-bar panel's Quit button, the updater and a
-/// logout-initiated terminate all arrive here — they used to kill the process outright, so the
-/// guest's filesystems were never flushed. The terminate is deferred until the flush +
-/// power-off finishes.
+/// The single place the engine — and every running VM — is settled on the way out. Every
+/// terminate route (⌘Q, Dock Quit, menu-bar Quit, updater, logout) lands here, and the reply
+/// waits for the guest flush + power-off.
 ///
 /// **VMs.** User VMs run in this process, so quitting is a power cut for each of them.
 /// `QuitPlan` decides from the *reason* (`classifyQuit`, S8) and the user's policy: an ordinary
@@ -63,9 +58,10 @@ final class AppTerminationDelegate: NSObject, NSApplicationDelegate {
     /// `NSWorkspace.willPowerOffNotification` arrived for the quit about to be asked (AppKit
     /// posts it ~1 ms before `applicationShouldTerminate` for the attribute form, S8).
     private var powerOffSeenAt: Date?
-    /// Signalled when the engine shutdown finishes. Lets a *second* terminate request wait
-    /// for the shutdown already in flight instead of having to choose between cancelling it
-    /// and killing the guest. Nonisolated: the completion fires on a background queue.
+    /// Signalled when the whole settle (engine and every VM) finishes — `partDone`'s last
+    /// part. Lets a *second* terminate request wait for the settle already in flight instead
+    /// of having to choose between cancelling it and killing the guests. Nonisolated: the
+    /// completion fires on a background queue.
     private nonisolated let shutdownDone = DispatchSemaphore(value: 0)
     /// Parts of the settle still running (engine, VMs). Reply when it reaches zero.
     private nonisolated let pendingParts = Locked(0)
@@ -223,8 +219,9 @@ final class AppTerminationDelegate: NSObject, NSApplicationDelegate {
                 Self.explicitQuitRequested = false
                 Log.info("quit (\(reason.rawValue)): VM copy in progress — refused")
                 let alert = NSAlert()
-                alert.messageText = "VM copy in progress."
-                alert.informativeText = "Quit when it finishes."
+                alert.messageText = "Can't quit while copying a VM"
+                alert.informativeText = "Quit after the copy finishes."
+                alert.alertStyle = .informational
                 NSApp.activate()
                 alert.runModal()
                 return .terminateCancel
@@ -234,8 +231,7 @@ final class AppTerminationDelegate: NSObject, NSApplicationDelegate {
             waitingForCopies = true
             inFlightReason = reason
             // Nothing new may start while the logout waits: no copy, no VM.
-            MachineFileJobs.shared.closed = true
-            MachineController.startGate.withLock { $0.terminating = true }
+            closeStartsForQuit()
             Self.machines?.noteCopiesMayBeInterrupted()
             whenCopiesFinish { [weak self] in
                 guard let self else { return }
@@ -253,9 +249,14 @@ final class AppTerminationDelegate: NSObject, NSApplicationDelegate {
         inFlightReason = reason
         // No Duplicate/Move may start from a window still open during the settle, and no VM:
         // either would be cut off by the reply.
+        closeStartsForQuit()
+        return beginSettle(decision, reason: reason) ? .terminateLater : .terminateNow
+    }
+
+    /// From here on no Duplicate/Move and no VM may start.
+    private func closeStartsForQuit() {
         MachineFileJobs.shared.closed = true
         MachineController.startGate.withLock { $0.terminating = true }
-        return beginSettle(decision, reason: reason) ? .terminateLater : .terminateNow
     }
 
     /// Settle the engine and VMs per `decision`; false when there is nothing to settle (the
@@ -279,12 +280,7 @@ final class AppTerminationDelegate: NSObject, NSApplicationDelegate {
         engine?.shutdownForTerminate { self.partDone() }
         if !items.isEmpty {
             Log.info("quit (\(reason.rawValue)): settling \(items.count) VM(s)")
-            vmsMayAsk.value = items.contains { item in
-                switch item.action {
-                case .suspend: return true
-                case .shutDown(let deadline, let onTimeout): return deadline > 0 && onTimeout == .askUser
-                }
-            }
+            vmsMayAsk.value = items.contains { $0.action.mayAskUser }
             MachineController.settle(items) {
                 self.vmsMayAsk.value = false
                 self.partDone()
@@ -299,19 +295,10 @@ final class AppTerminationDelegate: NSObject, NSApplicationDelegate {
     /// (a main-actor hop when its detached work returns) is the event — `busy` is observed,
     /// never polled. A logout arrives as an Apple event, not inside a main-queue drain, so that
     /// hop runs during the `.terminateLater` wait.
-    private func whenCopiesFinish(_ body: @escaping @MainActor () -> Void) {
+    private func whenCopiesFinish(_ body: @escaping @MainActor @Sendable () -> Void) {
         let jobs = MachineFileJobs.shared
-        guard !jobs.busy.isEmpty else { body(); return }
-        withObservationTracking {
-            _ = jobs.busy
-        } onChange: { [weak self] in
-            // `onChange` fires before the write lands: look on the next run-loop turn, in the
-            // modes AppKit's terminate wait runs.
-            RunLoop.main.perform(inModes: [.common, .default, .modalPanel]) {
-                MainActor.assumeIsolated { self?.whenCopiesFinish(body) }
-            }
-            CFRunLoopWakeUp(CFRunLoopGetMain())
-        }
+        // The run loop, in the modes AppKit's terminate wait runs.
+        ObservationWait.until({ jobs.busy.isEmpty }, hop: .runLoop, then: body)
     }
 
     /// One part finished (background queue). The last one replies.
@@ -339,13 +326,10 @@ final class AppTerminationDelegate: NSObject, NSApplicationDelegate {
     /// from inside one — so anything scheduled with `DispatchQueue.main` or an unstructured
     /// `Task` may never run, and the reply never arrives (the app then hangs with no way out
     /// but Force Quit). A `CFRunLoopPerformBlock` in the modes that nested loop actually
-    /// runs always lands. Keeping the reply on this route is what makes the terminate safe
-    /// no matter where `NSApp.terminate` was called from.
+    /// runs always lands (`MainRunLoop`). Keeping the reply on this route is what makes the
+    /// terminate safe no matter where `NSApp.terminate` was called from.
     nonisolated private func replyOnMainRunLoop() {
-        RunLoop.main.perform(inModes: [.common, .default, .modalPanel]) {
-            MainActor.assumeIsolated { self.reply() }
-        }
-        CFRunLoopWakeUp(CFRunLoopGetMain())
+        MainRunLoop.perform { self.reply() }
     }
 
     /// Last-resort deadline, in case the stop never reports back at all. A run-loop timer
@@ -356,7 +340,7 @@ final class AppTerminationDelegate: NSObject, NSApplicationDelegate {
         let timer = Timer(timeInterval: interval, repeats: false) { _ in
             MainActor.assumeIsolated {
                 // Never while a prompt is up (or between a declined prompt and the next): the
-                // user is there and decides — no silent power cut (plan change 10).
+                // user is there and decides — no silent power cut (§14).
                 if MachineController.awaitingUser.value > 0 { self.armWatchdog(); return }
                 // Nor mid-Suspend (the save, flush and publish of a guest's RAM, §14), nor in a
                 // Shut Down that may still end in the prompt (a failed suspend's fallback) —
@@ -400,6 +384,9 @@ private enum AppControllers {
     static let machines = MachineController(engine: engine)
 }
 
+/// The Velox desktop app: the menu-bar controller, the dashboard, Settings, a logs window per
+/// container, and a window plus a settings window per VM. The engine VM and every user VM run
+/// in this process, so this single app both hosts them and renders their state.
 @main
 struct VeloxApp: App {
     // Plain references, not `@State`: the controllers are @Observable, so `body` tracks what
@@ -434,7 +421,9 @@ struct VeloxApp: App {
             || engine.state == .napping
         let runningCount = engine.state.isRunning
             ? (engine.resources?.containers.filter(\.isRunning).count ?? 0) : 0
+        let runningVMs = machines.runningCount
         let updateAvailable = engine.availableUpdate?.isUpdateAvailable == true
+        let quitting = engine.isTerminating
 
         Window("Velox", id: WindowID.dashboard) {
             RootView()
@@ -442,7 +431,6 @@ struct VeloxApp: App {
                 .environment(remotes)
                 .environment(machines)
                 .machineSettingsOpener()
-                .onAppear { AppPresence.windowAppeared() }
                 .sheet(isPresented: Binding(
                     get: { engine.needsOnboarding },
                     set: { if !$0 { engine.completeOnboarding() } }
@@ -463,9 +451,10 @@ struct VeloxApp: App {
             // Same `Image(systemName:)` the old `systemImage:` form used (so it sizes
             // and tints identically to the original menu-bar icon), with a moon badge
             // knocked in only while Resource Saver is idling the VM, and the running-
-            // container count beside it (only when non-zero).
+            // container and VM counts beside it (only when non-zero).
             MenuBarLabelHost(symbol: menuSymbol, saving: saverActive, count: runningCount,
-                             updateAvailable: updateAvailable)
+                             machineCount: runningVMs, updateAvailable: updateAvailable,
+                             quitting: quitting)
         }
         .menuBarExtraStyle(.window)
 
@@ -473,7 +462,6 @@ struct VeloxApp: App {
             SettingsView()
                 .environment(engine)
                 .environment(machines)
-                .onAppear { AppPresence.windowAppeared() }
         }
         .windowResizability(.contentMinSize)
         .defaultSize(width: 720, height: 560)
@@ -487,7 +475,6 @@ struct VeloxApp: App {
                 LogWindowHost(target: target)
                     .environment(engine)
                     .environment(remotes)
-                    .onAppear { AppPresence.windowAppeared() }
             }
         }
         .windowResizability(.contentMinSize)
@@ -512,14 +499,16 @@ struct VeloxApp: App {
                 MachineSettingsHost(target: target)
                     .environment(engine)
                     .environment(machines)
-                    .onAppear { AppPresence.windowAppeared() }
             }
         }
         .windowResizability(.contentMinSize)
         .defaultSize(width: 820, height: 560)
         .defaultLaunchBehavior(.suppressed)
         .windowToolbarStyle(.unified)
-        .commands { MachineCommands(machines: machines, engine: engine) }
+        .commands {
+            MachineCommands(machines: machines, engine: engine)
+            MachineMenuCommands()
+        }
     }
 }
 
@@ -531,11 +520,14 @@ private struct MenuBarLabelHost: View {
     let symbol: String
     let saving: Bool
     let count: Int
+    let machineCount: Int
     let updateAvailable: Bool
+    let quitting: Bool
     @Environment(\.openWindow) private var openWindow
 
     var body: some View {
-        MenuBarLabel(symbol: symbol, saving: saving, count: count, updateAvailable: updateAvailable)
+        MenuBarLabel(symbol: symbol, saving: saving, count: count, machineCount: machineCount,
+                     updateAvailable: updateAvailable, quitting: quitting)
             .onAppear { AppPresence.capture(openWindow) }
     }
 }

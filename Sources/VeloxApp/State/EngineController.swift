@@ -75,6 +75,11 @@ final class EngineController {
     /// terminate, the one quit an update in flight accepts.
     private(set) var updateRelaunching = false
 
+    /// Set by `MachineController`: settle every VM the way a `.update` quit would, returning
+    /// nil once all are down, otherwise why not. A sibling hook, not a member, so the engine
+    /// stays VM-agnostic.
+    @ObservationIgnored var settleMachinesForUpdate: (() async -> String?)?
+
     /// The data disk the running VM actually has open, set beside `instanceLock` and cleared
     /// in `cleanup()`.
     ///
@@ -307,6 +312,16 @@ final class EngineController {
     var availableUpdate: Updater.UpdateCheckResult?
     var checkingForUpdate = false
     var updateInProgress = false
+    /// Why the last update was abandoned before installing ("A VM didn't stop."). Cleared by
+    /// the next check or update.
+    private(set) var updateAbandoned: String?
+    /// What the update UI shows beside its button: an abandoned update's reason, else the check's.
+    var updateMessage: String? { updateAbandoned ?? availableUpdate?.message }
+
+    /// The engine VM's configured RAM.
+    var configuredMemoryBytes: UInt64 { UInt64(max(config.memoryGiB, 0)) << 30 }
+    /// The active workspace's data disk size, in bytes.
+    var activeDiskBytes: UInt64 { UInt64(max(activeWorkspace?.diskGiB ?? config.diskGiB, 0)) << 30 }
 
     init() {
         config = VeloxConfig.load()
@@ -382,6 +397,7 @@ final class EngineController {
     func checkForUpdates() async {
         checkingForUpdate = true
         defer { checkingForUpdate = false }
+        updateAbandoned = nil
         availableUpdate = await Updater.checkForUpdate()
     }
 
@@ -399,13 +415,10 @@ final class EngineController {
     /// A failure at any step costs nothing it doesn't have to: the download and checks run
     /// while the engine keeps serving; a stop that can't be confirmed abandons the update
     /// (never swap under a live VM); a failed swap restarts the engine on the old build.
-    /// Set by `MachineController`: settle every VM the way a `.update` quit would, returning
-    /// whether all are down. A sibling hook, not a member, so the engine stays VM-agnostic.
-    @ObservationIgnored var settleMachinesForUpdate: (() async -> Bool)?
-
     func applyUpdate() {
         guard !updateInProgress, !isEngineOwned, !isTerminating else { return }
         updateInProgress = true
+        updateAbandoned = nil
         Task { await runUpdate() }
     }
 
@@ -426,26 +439,25 @@ final class EngineController {
         // Every way out except the relaunch hands the controls back. Not a `defer`: after
         // `NSApp.terminate` the app is still shutting down, and must not show Start again.
         func abandon() { engineOwner = nil; updateInProgress = false }
+        // A terminate owns the engine stop: drop the staged build, leave the controls.
+        func standDown() { Log.info("update: app terminating — update abandoned"); Updater.discard(staged) }
         // VMs first, in this process: a VM still running when the new build launches holds
         // its bundle's run.lock there, and a macOS guest's prompt would come from the old app.
-        if let settle = settleMachinesForUpdate, !(await settle()) {
-            Log.warn("update: a VM did not stop — update abandoned")
+        if let settle = settleMachinesForUpdate, let reason = await settle() {
+            Log.warn("update: \(reason) — update abandoned")
+            updateAbandoned = reason
             Updater.discard(staged); abandon(); return
         }
         // A logout can land during the settle (the delegate accepts only that terminate while
         // an update runs): it owns the engine stop now, and no install may race its exit.
         // Controls stay as they are — the process is going.
-        guard !isTerminating else {
-            Log.info("update: app terminating — update abandoned"); Updater.discard(staged); return
-        }
+        guard !isTerminating else { standDown(); return }
         let wasRunning = state.isOn || state.isBusy
         guard await performStop() else {
             // The VM is still alive on its data disk; performStop latched the failure.
             Updater.discard(staged); abandon(); return
         }
-        guard !isTerminating else {
-            Log.info("update: app terminating — update abandoned"); Updater.discard(staged); return
-        }
+        guard !isTerminating else { standDown(); return }
         let installed = await withCheckedContinuation { (cont: CheckedContinuation<Bool, Never>) in
             DispatchQueue.global(qos: .userInitiated).async { cont.resume(returning: Updater.install(staged)) }
         }
@@ -733,20 +745,15 @@ final class EngineController {
     /// while the updater's `performStop` is still flushing — joins the one in flight rather
     /// than flushing and powering off the same VM a second time (§14).
     private nonisolated func teardown(completion: @escaping @Sendable () -> Void) {
-        let joined = teardownWaiters.withLock { waiters -> Bool in
-            if waiters != nil { waiters!.append(completion); return true }
-            waiters = [completion]
-            return false
+        guard teardownJoin.join(0, completion) else {
+            Log.info("engine: stop already in flight — joining"); return
         }
-        if joined { Log.info("engine: stop already in flight — joining"); return }
-        runTeardown { [teardownWaiters] in
-            for waiter in teardownWaiters.withLock({ w in defer { w = nil }; return w ?? [] }) {
-                waiter()
-            }
+        runTeardown { [teardownJoin] in
+            for waiter in teardownJoin.finish(0) { waiter() }
         }
     }
-    /// Completions waiting on the teardown in flight; nil when none is running.
-    private nonisolated let teardownWaiters = Locked<[@Sendable () -> Void]?>(nil)
+    /// The teardown in flight and the completions waiting on it (one key: one engine).
+    private nonisolated let teardownJoin = InFlightJoin<Int>()
 
     private nonisolated func runTeardown(completion: @escaping @Sendable () -> Void) {
         DispatchQueue.global(qos: .userInitiated).async { [manager, runtimeBox, napGateBox, napInFlight] in
@@ -1499,34 +1506,5 @@ final class EngineController {
         }
         Log.warn("dockerd did not respond within 30s")
         return false
-    }
-}
-
-/// The process's one App Nap activity (§10), shared by the engine and the user's VMs: a napped
-/// process has its threads — the engine's and every VM's vCPU and device queues — timer-throttled
-/// and pushed to efficiency cores, so a build or a guest crawls exactly when Velox is in the
-/// background. It begins when the first holder runs and ends when the last stops;
-/// `AllowingIdleSystemSleep`, so the Mac can still sleep when idle (guests pause, the engine's
-/// ClockSync re-syncs on wake).
-@MainActor
-final class AppActivity {
-    static let shared = AppActivity()
-
-    enum Holder: Hashable { case engine, machines }
-
-    private var holders: Set<Holder> = []
-    private var token: NSObjectProtocol?
-
-    /// Idempotent per holder: holding twice or releasing twice changes nothing.
-    func hold(_ holder: Holder, _ running: Bool) {
-        if running { holders.insert(holder) } else { holders.remove(holder) }
-        if !holders.isEmpty, token == nil {
-            token = ProcessInfo.processInfo.beginActivity(
-                options: [.userInitiatedAllowingIdleSystemSleep],
-                reason: "Velox engine or virtual machines are running")
-        } else if holders.isEmpty, let token {
-            ProcessInfo.processInfo.endActivity(token)
-            self.token = nil
-        }
     }
 }

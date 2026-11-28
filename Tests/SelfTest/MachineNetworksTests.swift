@@ -72,7 +72,8 @@ private func net(_ gateway: String = "192.168.230.1", mode: MachineNetwork.Mode 
     rejects({ $0.gateway = "192.168.230.254" }, "Gateway must end in .1.")
     rejects({ $0.gateway = "nope" }, "Invalid subnet.")
     rejects({ $0.gateway = "8.8.8.1" }, "Subnet must be private.")
-    rejects({ $0.name = "  " }, "Name is empty.")
+    rejects({ $0.name = "  " }, "Name can't be empty.")
+    rejects({ $0.name = String(repeating: "x", count: 65) }, "Name is too long.")
     rejects({ $0.reservations = [.init(mac: "02:00:00:00:00:01", ip: "192.168.231.5")] },
             "Address 192.168.231.5 is outside the subnet.")
     rejects({ $0.reservations = [.init(mac: "02:00:00:00:00:01", ip: "192.168.230.1")] },
@@ -110,19 +111,8 @@ private func net(_ gateway: String = "192.168.230.1", mode: MachineNetwork.Mode 
     equal(decoded?.forwards.first?.guestPort, 2222, "decode: guestPort defaults to hostPort")
     equal(decoded?.forwards.first?.proto, .tcp, "decode: proto defaults to tcp")
     equal(MachineNetwork.Mode.host.displayName, "Private", "host mode label")
-
-    // Fingerprint: order-insensitive, changes with anything vmnet bakes in, not with the name.
-    var a = n, b = n
-    a.reservations = [.init(mac: "02:00:00:00:00:01", ip: "192.168.230.100"),
-                      .init(mac: "02:00:00:00:00:02", ip: "192.168.230.101")]
-    b.reservations = a.reservations.reversed()
-    b.name = "Renamed"
-    equal(a.fingerprint, b.fingerprint, "fingerprint ignores order and name")
-    b.forwards = [.init(hostPort: 2222, guestIP: "192.168.230.100", guestPort: 22)]
-    check(a.fingerprint != b.fingerprint, "fingerprint sees a forward")
-    var c = a
-    c.mode = .host
-    check(a.fingerprint != c.fingerprint, "fingerprint sees the mode")
+    equal(MachineNetwork.Mode.shared.hint, "Internet, Mac and VMs.", "shared mode hint")
+    equal(MachineNetwork.Mode.host.hint, "Mac and VMs only.", "host mode hint")
 }
 
 @MainActor private func reservationTests() {
@@ -145,6 +135,9 @@ private func net(_ gateway: String = "192.168.230.1", mode: MachineNetwork.Mode 
     n.releaseReservation(mac: "02:00:00:00:00:01")
     equal(try? n.reserve(mac: "02:00:00:00:00:05"), "192.168.230.100", "reuses the lowest freed address")
     check((try? n.validate()) != nil, "allocated reservations validate")
+    // A forward target is taken too: it already names an address the user handed out.
+    n.forwards = [.init(hostPort: 8080, guestIP: "192.168.230.104", guestPort: 80)]
+    equal(try? n.reserve(mac: "02:00:00:00:00:06"), "192.168.230.105", "skips a forward target")
 
     equal(netThrows { _ = try n.reserve(mac: "bogus") }, "Invalid MAC address.", "bad MAC")
     var full = net()
@@ -170,7 +163,7 @@ private func net(_ gateway: String = "192.168.230.1", mode: MachineNetwork.Mode 
     check(MachineNetworkPlanner.suggestGateway(avoiding: all) == nil, "192.168.64.0/24 is reserved")
     all.removeLast()
     equal(MachineNetworkPlanner.suggestGateway(avoiding: all), "192.168.254.1", "last free /24 found")
-    let hosts = MachineNetworkPlanner.hostSubnets()
+    let hosts = IPv4Subnet.hostInterfaces()
     check(!hosts.contains { $0.network.value == 0 || $0.prefix == 0 }, "host subnets skip zero ip/mask")
     check(hosts.contains { $0.network.octets.first == 127 }, "one enumerator: loopback kept, like named access")
     check(IPv4Subnet(cidr: "192.168.1.0/24")!.overlapsAny([IPv4Subnet(cidr: "192.168.0.0/16")!]),
@@ -180,10 +173,12 @@ private func net(_ gateway: String = "192.168.230.1", mode: MachineNetwork.Mode 
     check(!IPv4Subnet(cidr: "10.0.0.0/8")!.overlapsAny([]), "overlapsAny: no host networks")
 
     equal(MachineNetworkPlanner.message(for: .VMNET_FAILURE, creating: true), "Subnet in use.", "create clash")
-    equal(MachineNetworkPlanner.message(for: .VMNET_MEM_FAILURE, creating: true), "Missing entitlement.",
+    equal(MachineNetworkPlanner.message(for: .VMNET_MEM_FAILURE, creating: true), Entitlements.unsignedReason,
           "S9 gotcha 2: no entitlement looks like MEM_FAILURE")
     equal(MachineNetworkPlanner.message(for: .VMNET_INVALID_ARGUMENT), "Invalid network settings.", "invalid arg")
     equal(MachineNetworkPlanner.message(for: .VMNET_FAILURE), "Network error.", "generic failure")
+    equal(MachineNetworkPlanner.message(for: .VMNET_NOT_AUTHORIZED), "Network permission denied.",
+          "not authorized")
 }
 
 @MainActor private func withNetworkSandbox(_ body: (URL) -> Void) {
@@ -219,33 +214,23 @@ private func net(_ gateway: String = "192.168.230.1", mode: MachineNetwork.Mode 
 
         guard let a, let b else { check(false, "create failed"); return }
         let mac = "02:aa:bb:cc:dd:01"
-        equal(try? MachineNetworkStore.ensureReservation(networkID: a.id, mac: mac), "192.168.231.100",
+        equal(try? MachineNetworkStore.ensureReservation(networkID: a.id, mac: mac).reservedIP(forMAC: mac),
+              "192.168.231.100",
               "reservation persisted")
-        equal(try? MachineNetworkStore.ensureReservation(networkID: a.id, mac: mac.uppercased()),
+        equal(try? MachineNetworkStore.ensureReservation(networkID: a.id, mac: mac.uppercased())
+                .reservedIP(forMAC: mac),
               "192.168.231.100", "ensureReservation is idempotent")
         equal(try? MachineNetworkStore.load().network(id: a.id)?.reservations.count, 1, "one row")
 
-        var edited = a
-        edited.forwards = [.init(hostPort: 2222, guestIP: "192.168.231.100", guestPort: 22)]
-        edited.reservations = (try? MachineNetworkStore.load().network(id: a.id)?.reservations) ?? []
-        check((try? MachineNetworkStore.update(edited)) != nil, "update with a forward")
-        var moved = edited
-        moved.gateway = "192.168.230.1"
-        equal(netThrows { try MachineNetworkStore.update(moved, hostSubnets: lan) },
-              "Subnet is used by this Mac.", "update: moving onto the LAN refused")
-        var renamed = edited
-        renamed.name = "Lab 2"
-        check((try? MachineNetworkStore.update(renamed, hostSubnets: [IPv4Subnet(cidr: "192.168.231.0/24")!])) != nil,
-              "update: unchanged gateway not re-checked")
-        renamed.name = "Lab"
-        _ = try? MachineNetworkStore.update(renamed)
-        var clash = b
-        clash.forwards = [.init(hostPort: 2222, guestIP: "10.20.30.100", guestPort: 22)]
-        equal(netThrows { try MachineNetworkStore.update(clash) }, "Port 2222 is used by Lab.",
-              "host port clash across networks")
+        let ssh = MachineNetwork.PortForward(hostPort: 2222, guestIP: "192.168.231.100", guestPort: 22)
+        check((try? MachineNetworkStore.update(id: a.id, name: a.name, mode: a.mode, forwards: [ssh])) != nil,
+              "update with a forward")
+        let clash = MachineNetwork.PortForward(hostPort: 2222, guestIP: "10.20.30.100", guestPort: 22)
+        equal(netThrows { try MachineNetworkStore.update(id: b.id, name: b.name, mode: b.mode, forwards: [clash]) },
+              "Port 2222 is used by Lab.", "host port clash across networks")
 
         let saved = try? MachineNetworkStore.load()
-        equal(saved?.revision, 6, "revision bumps per write (2 creates, 1 reservation, 3 updates)")
+        equal(saved?.revision, 4, "revision bumps per write (2 creates, 1 reservation, 1 update)")
         equal(saved?.network(id: a.id)?.forwards.first?.hostPort, 2222, "forward round trip")
         check(FileManager.default.fileExists(atPath: root.appendingPathComponent("networks.json.bak").path),
               "a .bak of the last good copy")
@@ -275,7 +260,7 @@ private func net(_ gateway: String = "192.168.230.1", mode: MachineNetwork.Mode 
         // A corrupt file fails loudly, wedges every mutation, and recovers only by quarantine.
         let manifestURL = root.appendingPathComponent("networks.json")
         equal(netThrows { _ = try MachineNetworkStore.quarantineCorruptManifest() },
-              "The network list reads correctly now.", "quarantine leaves a readable file alone")
+              "Network list is fine now. Reload.", "quarantine leaves a readable file alone")
         equal(try? MachineNetworkStore.load().networks.map(\.id), [b.id], "refused quarantine kept the list")
         try? "{nope".write(to: manifestURL, atomically: true, encoding: .utf8)
         do {
@@ -311,6 +296,7 @@ private func net(_ gateway: String = "192.168.230.1", mode: MachineNetwork.Mode 
         else { check(false, "create in sandbox"); return }
         // A VM reserves an IP while the editor holds its snapshot (`a`, no reservations).
         let ip = try? MachineNetworkStore.ensureReservation(networkID: a.id, mac: "02:aa:bb:cc:dd:02")
+            .reservedIP(forMAC: "02:aa:bb:cc:dd:02")
         let ssh = MachineNetwork.PortForward(hostPort: 2200, guestIP: "10.40.0.100", guestPort: 22)
         let edited = try? MachineNetworkStore.update(id: a.id, name: " Lab 2 ", mode: .host, forwards: [ssh])
         equal(edited?.name, "Lab 2", "edit: name normalized")
@@ -322,7 +308,7 @@ private func net(_ gateway: String = "192.168.230.1", mode: MachineNetwork.Mode 
         equal(saved?.created, a.created, "edit keeps created")
 
         equal(netThrows { try MachineNetworkStore.update(id: a.id, name: "  ", mode: .shared, forwards: []) },
-              "Name is empty.", "edit: empty name refused")
+              "Name can't be empty.", "edit: empty name refused")
         let outside = MachineNetwork.PortForward(hostPort: 8080, guestIP: "10.41.0.100", guestPort: 80)
         equal(netThrows { try MachineNetworkStore.update(id: a.id, name: "Lab", mode: .shared, forwards: [outside]) },
               "Address 10.41.0.100 is outside the subnet.", "edit: forward outside the subnet refused")
@@ -348,10 +334,10 @@ private func net(_ gateway: String = "192.168.230.1", mode: MachineNetwork.Mode 
     equal(netThrows { _ = try host.attachment(for: spec) }, "No network selected.", "vmnet NIC without a network")
     var invalid = net()
     invalid.gateway = "192.168.230.0"
-    equal(netThrows { _ = try host.attachment(for: invalid, machineID: "11111111") },
+    equal(netThrows { _ = try host.attachment(for: invalid, machineID: "11111111",
+                                                          mac: spec.network.macAddress) },
           "Gateway must end in .1.", "validated before any vmnet call")
-    check(!host.isLive(invalid.id) && host.users(of: invalid.id).isEmpty, "nothing live after a refusal")
-    check(!host.isStale(net()), "not live → not stale")
+    check(!host.isLive(invalid.id), "nothing live after a refusal")
     host.release(machineID: "11111111") // no-op, must not crash
-    check(MachineNetworkHost.shared.users(of: "ffffffff").isEmpty, "shared host starts empty")
+    check(!MachineNetworkHost.shared.isLive("ffffffff"), "shared host starts empty")
 }

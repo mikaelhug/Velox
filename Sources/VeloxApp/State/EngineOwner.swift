@@ -48,8 +48,7 @@ enum EngineOwner: Equatable {
         case .cloningWorkspace(let name, _):
             return "Duplicating \(name)… every container, image and volume is being copied."
         case .updating:
-            return "Installing the Velox update… the engine stops now and starts again in "
-                 + "the new version."
+            return "Installing the update… VMs and the engine stop first, then Velox relaunches."
         }
     }
 
@@ -77,6 +76,6 @@ enum EngineOwner: Equatable {
     }
 
     private static func percent(_ p: Double) -> String {
-        p > 0 ? " \(Int(p * 100))%" : ""
+        p > 0 ? " " + Format.percent(p) : ""
     }
 }
