@@ -1,0 +1,34 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <!--
+      Entitlements for a SIGNED (Developer ID + embedded provisioning profile) Velox.app only.
+      Used by Scripts/build-app.sh instead of velox.entitlements when VELOX_PROVISIONING_PROFILE
+      is set. NEVER sign an ad-hoc build with this file: the two profile-gated keys below are
+      restricted, and AMFI refuses to launch an ad-hoc binary that claims them.
+
+      The profile must grant both restricted keys, and the signature must also carry the
+      team-scoped com.apple.application-identifier / com.apple.developer.team-identifier
+      values, which build-app.sh merges in from the profile (they are per-team, so they are
+      not hard-coded here). The app checks what it actually got at runtime
+      (Sources/VeloxCore/Machines/Entitlements.swift) and greys out anything missing.
+    -->
+
+    <!-- Every VM, and vmnet shared/host networks (S9). Same as velox.entitlements. -->
+    <key>com.apple.security.virtualization</key>
+    <true/>
+
+    <!-- Host microphone into a guest under the hardened runtime. -->
+    <key>com.apple.security.device.audio-input</key>
+    <true/>
+
+    <!-- USB passthrough (AccessoryAccess, macOS 27). Profile-gated. -->
+    <key>com.apple.developer.accessory-access.usb</key>
+    <true/>
+
+    <!-- Bridged networking (VZBridgedNetworkDeviceAttachment). Apple-managed, via DTS. -->
+    <key>com.apple.vm.networking</key>
+    <true/>
+</dict>
+</plist>

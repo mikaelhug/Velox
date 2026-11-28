@@ -4,7 +4,7 @@ import PackageDescription
 let package = Package(
     name: "Velox",
     platforms: [
-        .macOS(.v15)
+        .macOS("27.0")
     ],
     products: [
         .library(name: "VeloxCore", targets: ["VeloxCore"]),

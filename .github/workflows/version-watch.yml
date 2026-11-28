@@ -265,6 +265,20 @@ jobs:
         with:
           ssh-key: ${{ secrets.AUTOMATION_SSH_KEY }}
           fetch-depth: 0
+      # Minimum-macOS release-ordering gate (CLAUDE.md §3/§9): this run tags whatever is on
+      # main, so a minimum-OS raise merged before the release carrying
+      # Updater.meetsMinimumSystem was published must stop HERE, before the tag. Checked on the
+      # validated commit against the newest v* tag on its ancestry (fails closed: needs the
+      # fetch-depth: 0 history + tags above).
+      - name: Minimum-macOS release-ordering gate
+        run: |
+          set -euo pipefail
+          BUMP_SHA="${{ needs.prepare.outputs.bump_sha }}"
+          [ -n "$BUMP_SHA" ] || { echo "::error::prepare did not export bump_sha"; exit 1; }
+          git fetch origin "$BUMP_BRANCH"
+          [ "$(git rev-parse FETCH_HEAD)" = "$BUMP_SHA" ] || {
+            echo "::error::$BUMP_BRANCH moved during the run — refusing to gate an unvalidated commit."; exit 1; }
+          bash Scripts/check-min-os-order.sh --target "$BUMP_SHA"
       - name: Fast-forward main to the validated bump + tag the release
         env:
           NEW: ${{ needs.prepare.outputs.new_version }}

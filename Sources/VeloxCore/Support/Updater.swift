@@ -1,3 +1,4 @@
+import AppKit
 import CryptoKit
 import Foundation
 
@@ -57,6 +58,13 @@ public enum Updater {
             Log.error("update: VELOX_GITHUB_REPO is not configured in versions.env")
             return
         }
+        // Before any download: a running app (or any Velox VM) must settle through the app's
+        // own update path (`settleForUpdate`, CLAUDE.md §14) — swapping the bundle under it and
+        // launching a second instance would leave two apps on one run.lock.
+        if apply, let refusal = cliApplyRefusal() {
+            Log.error("update: \(refusal)")
+            exit(1)
+        }
         print("Checking \(repo) for updates (current v\(Versions.velox))…")
 
         guard let url = URL(string: "https://api.github.com/repos/\(repo)/releases/latest"),
@@ -77,15 +85,44 @@ public enum Updater {
         print("Update available: v\(latest)  (you have v\(Versions.velox))")
         print("  \(release.htmlURL)")
         if apply {
-            // The CLI process runs no engine of its own, so there is nothing to stop between
-            // staging and the swap.
-            if let staged = stage(release), install(staged) {
-                relaunch(staged)
-                exit(0)
+            // The CLI process runs no engine of its own, and `cliApplyRefusal` found no app or
+            // Velox VM, so there is nothing to stop between staging and the swap. Re-check
+            // after the (slow) download in case the app was launched meanwhile.
+            if let staged = stage(release) {
+                if let refusal = cliApplyRefusal() {
+                    discard(staged)
+                    Log.error("update: \(refusal)")
+                    exit(1)
+                }
+                if install(staged) {
+                    relaunch(staged, newInstance: false)
+                    exit(0)
+                }
             }
         } else {
             print("Run `velox update --apply` to download and install it.")
         }
+    }
+
+    /// The app's `CFBundleIdentifier` (Scripts/build-app.sh).
+    public static let appBundleID = "dev.velox.VeloxApp"
+
+    /// Why the CLI must not apply an update right now, or nil. The app owns the update while it
+    /// runs: only it can settle its VMs first (§14). A Velox VM without the app (a CLI
+    /// `velox start`) is refused too — its binary is the bundle being swapped.
+    static func cliApplyRefusal() -> String? {
+        let me = ProcessInfo.processInfo.processIdentifier
+        let appRunning = NSRunningApplication.runningApplications(withBundleIdentifier: appBundleID)
+            .contains { $0.processIdentifier != me && !$0.isTerminated }
+        return cliApplyRefusal(appRunning: appRunning,
+                               veloxVMRunning: VMProcessProbe.discover().contains { $0.owner.isVelox })
+    }
+
+    /// Pure decision behind `cliApplyRefusal()`.
+    public static func cliApplyRefusal(appRunning: Bool, veloxVMRunning: Bool) -> String? {
+        if appRunning { return "Velox is running. Update from the app." }
+        if veloxVMRunning { return "Velox VMs are running. Stop them first." }
+        return nil
     }
 
     private static func fetchLatest(_ url: URL) -> Release? {
@@ -180,17 +217,11 @@ public enum Updater {
         let dest = dir.appendingPathComponent(asset.name)
 
         print("Downloading \(asset.name)…")
-        let sem = DispatchSemaphore(value: 0)
-        // Synchronized by the semaphore (the closure signals; we read only after wait()).
-        nonisolated(unsafe) var saved = false
-        URLSession.shared.downloadTask(with: assetURL) { tmp, _, _ in
-            defer { sem.signal() }
-            guard let tmp else { return }
-            try? FileManager.default.removeItem(at: dest)
-            saved = (try? FileManager.default.moveItem(at: tmp, to: dest)) != nil
-        }.resume()
-        _ = sem.wait(timeout: .now() + 600)
-        guard saved else { Log.error("update: download failed"); return nil }
+        // The shared `Downloader` (CLAUDE.md §10): resumes an interrupted download on the next
+        // try and only ever leaves a complete archive at `dest`.
+        if let failure = Downloader.downloadBlocking(from: assetURL, to: dest, userAgent: "velox-updater") {
+            Log.error("update: download failed (\(failure.localizedDescription))"); return nil
+        }
         print("Saved \(dest.lastPathComponent).")
 
         // Integrity gate: the CI signs each release .zip with Ed25519 (release-sign.swift);
@@ -274,10 +305,12 @@ public enum Updater {
     }
 
     /// Step 3: start the freshly installed build. The caller quits right after.
-    public static func relaunch(_ update: StagedUpdate) {
+    /// `newInstance` (`open -n`) is for the GUI, which is still running when it relaunches
+    /// itself; the CLI passes false so it can never start a second app instance (§14).
+    public static func relaunch(_ update: StagedUpdate, newInstance: Bool = true) {
         print("Relaunching…")
         let open = Process(); open.executableURL = URL(fileURLWithPath: "/usr/bin/open")
-        open.arguments = ["-n", update.target.path]
+        open.arguments = (newInstance ? ["-n"] : []) + [update.target.path]
         do { try open.run() } catch {
             // The swap already succeeded — don't die silently with nothing relaunched.
             Log.error("update: relaunch failed (\(error.localizedDescription)) — open \(update.target.path) manually")

@@ -7,6 +7,7 @@ import VeloxCore
 struct RootView: View {
     @Environment(EngineController.self) private var engine
     @Environment(RemoteHostController.self) private var remotes
+    @Environment(MachineController.self) private var machines
     @State private var selection: SidebarItem? = .overview
     @State private var showPalette = false
 
@@ -28,6 +29,7 @@ struct RootView: View {
                 }
                 HostsSection()
                 WorkspacesSection()
+                MachinesSection()
                 Section("System") {
                     row(.engineLogs)
                 }
@@ -42,6 +44,11 @@ struct RootView: View {
             // can silently never appear. See `WorkspacePanel`.
             .workspacePrompts(engine)
             .remoteHostPrompts(remotes)
+            .newMachineSheet(machines)
+            // VM prompts and failures too: `MachineController.open(_:)` reports a bad
+            // .veloxvm / velox:// link and then opens the dashboard on whatever pane was last
+            // shown, so a host on the VM pane would surface it late or never.
+            .machinePanelPrompts(machines)
             .safeAreaInset(edge: .bottom) {
                 EngineStatusBar()
                     .padding(10)
@@ -51,7 +58,7 @@ struct RootView: View {
                 .frame(minWidth: 560, minHeight: 360)
                 // Row affordances several view types deep (port links, the shell hand-off)
                 // need to know which daemon they act on. See `EnvironmentValues.dockerTarget`.
-                .environment(\.dockerTarget, dashboard?.target ?? .local)
+                .environment(\.dockerTarget, isMachines ? .local : dashboard?.target ?? .local)
                 .environment(\.engineIdle, remotes.selection.isLocal && engine.state == .napping)
                 // Rebuild the detail pane when the workspace OR the host changes.
                 // `OverviewModel` captures the data-disk URL at init, so a pane that
@@ -136,6 +143,9 @@ struct RootView: View {
     /// Forces a fresh detail pane per (host, workspace). A workspace only scopes the local
     /// engine, so it is deliberately not part of a remote host's identity.
     private var paneIdentity: String {
+        // VMs are always This Mac and independent of the engine: switching host, workspace or
+        // engine session must not rebuild the VM table (and drop its selection).
+        if isMachines { return "machines" }
         switch remotes.selection {
         // The store is part of the identity: every pane captures its store and client once, into
         // `@State`, so a new engine session (a Stop → Start) must rebuild them. An idle stop and its
@@ -166,10 +176,13 @@ struct RootView: View {
     /// is the one piece of chrome that is always visible.
     private var navigationTitle: String {
         let pane = selection?.title ?? "Velox"
-        guard let id = remotes.selection.remoteID,
+        guard !isMachines, let id = remotes.selection.remoteID,
               let host = remotes.host(id: id) else { return pane }
         return "\(pane) — \(host.name)"
     }
+
+    /// The Virtual Machines pane is on screen (it ignores the selected host).
+    private var isMachines: Bool { selection == .machines }
 
     /// One selectable sidebar row.
     private func row(_ item: SidebarItem) -> some View {
@@ -179,6 +192,9 @@ struct RootView: View {
     @ViewBuilder
     private func detail(for item: SidebarItem) -> some View {
         switch item {
+        case .machines:
+            // Always This Mac, and works with the engine stopped — no `dashboard` gate.
+            MachinesView(showEngineLogs: { selection = .engineLogs })
         case .engineLogs:
             if remotes.selection.isLocal {
                 // Always available — also shows the boot log and why a start failed.
@@ -235,18 +251,14 @@ struct EngineStatusBar: View {
                 ProgressView(value: fraction)
                     .progressViewStyle(.linear)
                     .frame(width: 54)
-            } else if engine.isEngineOwned || engine.state.isBusy {
-                ProgressView().controlSize(.small)
-            } else if engine.state == .napping {
-                Button("Resume") { Task { await engine.wake() } }
+            } else if let control = EngineControl(engine) {
+                // Only onboarding greys Start here: a workspace error still lets Start run and
+                // report itself, while the detail pane hides Start and shows the error.
+                Button(control.title) { control.run() }
                     .controlSize(.small)
-            } else if engine.state.isRunning {
-                Button("Stop") { Task { await engine.stop() } }
-                    .controlSize(.small)
+                    .disabled(control.blocker == .onboarding)
             } else {
-                Button("Start") { Task { await engine.start() } }
-                    .controlSize(.small)
-                    .disabled(engine.needsOnboarding)
+                ProgressView().controlSize(.small)
             }
         }
         .padding(.horizontal, 10)
@@ -286,14 +298,98 @@ struct EngineDownView: View {
                 Text("The Velox engine is \(engine.state.label.lowercased()). Start it to see \(item.title.lowercased()).")
             }
         } actions: {
-            if engine.state == .napping && !engine.isEngineOwned {
-                Button("Resume") { Task { await engine.wake() } }
-            } else if !engine.needsOnboarding && !engine.isEngineOwned && engine.workspaceError == nil {
-                Button(engine.state.isBusy ? "Starting…" : "Start Engine") {
-                    Task { await engine.start() }
+            // Start is hidden, not greyed, while onboarding or a workspace error blocks it —
+            // the description above already says why.
+            if let control = EngineControl(engine) {
+                if control.isEnabled {
+                    Button(control.kind == .start ? "Start Engine" : control.title) { control.run() }
                 }
-                .disabled(engine.state.isBusy)
+            } else if EngineControl.isInFlight(engine), EngineControl.startBlocker(engine) == nil {
+                Button("Starting…") {}.disabled(true)
             }
+        }
+    }
+}
+
+/// The engine's one Start / Stop / Resume control: the single rule behind `EngineStatusBar`,
+/// `EngineDownView` and the VM table's engine row, so their gates cannot drift (§10).
+///
+/// nil while something else holds the engine — an `EngineOwner` operation or a start/stop in
+/// flight; callers show progress instead.
+///
+/// The rule lives here; the presentation of a blocked control stays the caller's (`blocker`):
+/// the detail pane hides a blocked Start, the sidebar greys it only for onboarding, the VM
+/// table greys it for any blocker.
+@MainActor
+struct EngineControl {
+    enum Kind { case start, stop, resume }
+
+    /// Why the control should not run now.
+    enum Blocker: Equatable {
+        /// Setup is unfinished (`needsOnboarding`).
+        case onboarding
+        /// The workspace manifest failed to load (`workspaceError`); a start would throw it.
+        case workspaceError
+        /// The engine VM belongs to another process (`velox start`); this app can't stop it.
+        case runsElsewhere
+    }
+
+    let kind: Kind
+    let blocker: Blocker?
+    private let engine: EngineController
+
+    /// No blocker: the strict gate (VM table, detail pane).
+    var isEnabled: Bool { blocker == nil }
+
+    /// A start or stop is in flight and no `EngineOwner` operation holds the engine — the
+    /// case where `init` returns nil for a plain transition.
+    static func isInFlight(_ engine: EngineController) -> Bool {
+        !engine.isEngineOwned && engine.state.isBusy
+    }
+
+    /// What blocks a start, whatever the engine's state.
+    static func startBlocker(_ engine: EngineController) -> Blocker? {
+        if engine.needsOnboarding { return .onboarding }
+        if engine.workspaceError != nil { return .workspaceError }
+        return nil
+    }
+
+    /// `runsElsewhere`: shown as a blocked Stop, since this app can't stop it.
+    init?(_ engine: EngineController, runsElsewhere: Bool = false) {
+        if engine.isEngineOwned || engine.state.isBusy { return nil }
+        self.engine = engine
+        if runsElsewhere {
+            kind = .stop; blocker = .runsElsewhere
+        } else if engine.state == .napping {
+            kind = .resume; blocker = nil
+        } else if engine.state.isRunning {
+            kind = .stop; blocker = nil
+        } else {
+            kind = .start
+            blocker = Self.startBlocker(engine)
+        }
+    }
+
+    var title: String {
+        switch kind {
+        case .start: return "Start"
+        case .stop: return "Stop"
+        case .resume: return "Resume"
+        }
+    }
+
+    /// Starts the engine (`start`, `resume`) rather than stopping it.
+    var isStart: Bool { kind != .stop }
+
+    /// Callers gate presentation on `blocker`; only a stop of another process's engine is
+    /// refused here, since a blocked start reports its own reason (`performStart`).
+    func run() {
+        guard blocker != .runsElsewhere else { return }
+        let engine = self.engine
+        switch kind {
+        case .start: Task { await engine.start() }
+        case .stop: Task { await engine.stop() }
+        case .resume: Task { await engine.wake() }
         }
     }
 }
@@ -360,9 +456,11 @@ struct HostDownView: View {
 #if DEBUG
 struct RootView_Previews: PreviewProvider {
     static var previews: some View {
-        RootView()
-            .environment(EngineController())
+        let engine = EngineController()
+        return RootView()
+            .environment(engine)
             .environment(RemoteHostController())
+            .environment(MachineController(engine: engine))
             .frame(width: 820, height: 480)
     }
 }

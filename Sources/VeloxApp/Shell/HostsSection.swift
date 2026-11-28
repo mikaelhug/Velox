@@ -46,7 +46,7 @@ struct HostsSection: View {
             HStack(spacing: 4) {
                 Text("Hosts")
                 Spacer(minLength: 8)
-                AddHostButton { remotes.panel.beginAdd() }
+                SidebarAddButton(help: "Add a remote Docker host") { remotes.panel.beginAdd() }
             }
             .padding(.trailing, 8)
         }
@@ -75,32 +75,6 @@ struct HostsSection: View {
         Divider()
         Button("Rename…") { panel.begin(.rename(host), suggesting: host.name) }
         Button("Remove…", role: .destructive) { panel.begin(.delete(host)) }
-    }
-}
-
-/// The "+" in the section header. Same shape as `WorkspacesSection`'s, for the same reason:
-/// a bare `Image` in a `.plain` button is a ~10pt hit target that reads as decoration.
-private struct AddHostButton: View {
-    let action: () -> Void
-    @State private var hovering = false
-    @Environment(\.isEnabled) private var isEnabled
-
-    var body: some View {
-        Button(action: action) {
-            Image(systemName: "plus")
-                .font(.caption.weight(.semibold))
-                .frame(width: 13, height: 13)
-                .padding(3)
-                .background(
-                    RoundedRectangle(cornerRadius: 4, style: .continuous)
-                        .fill(hovering && isEnabled ? AnyShapeStyle(.quaternary)
-                                                    : AnyShapeStyle(.clear)))
-                .contentShape(RoundedRectangle(cornerRadius: 4, style: .continuous))
-        }
-        .buttonStyle(.plain)
-        .foregroundStyle(.secondary)
-        .onHover { hovering = $0 }
-        .help("Add a remote Docker host")
     }
 }
 

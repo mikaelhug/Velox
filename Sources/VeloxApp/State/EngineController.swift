@@ -66,6 +66,15 @@ final class EngineController {
     /// engine-owning operation.
     private(set) var isTerminating = false
 
+    /// The app committed to terminating: latched synchronously by the termination delegate
+    /// before its settle starts, so an update resuming between its steps sees it at once (the
+    /// latch in `beginTerminating` arrives on a main-actor hop that may not run before exit).
+    func latchTerminating() { isTerminating = true }
+
+    /// The updater installed the new build and is terminating to relaunch it — its own
+    /// terminate, the one quit an update in flight accepts.
+    private(set) var updateRelaunching = false
+
     /// The data disk the running VM actually has open, set beside `instanceLock` and cleared
     /// in `cleanup()`.
     ///
@@ -139,9 +148,6 @@ final class EngineController {
     /// Single-instance guard: acquired before boot, released on stop. Prevents a
     /// concurrent `velox start` (or second app) from attaching the same data.img.
     private var instanceLock: InstanceLock?
-    /// Held for the engine's lifetime to keep macOS App Nap from throttling the
-    /// embedded VM while Velox is backgrounded (see `start()`).
-    private var engineActivity: NSObjectProtocol?
     /// Trailing-debounces the config disk write so dragging a Settings slider doesn't
     /// JSON-encode + write the file on every integer tick.
     private var configSaveTask: Task<Void, Never>?
@@ -321,11 +327,7 @@ final class EngineController {
             // during app init instead of after SwiftUI has launched and drawn the dashboard.
             // A plain `Task` queued behind that work: launch→VM process measured 0.38–0.41 s in
             // the GUI vs 0.10 s in the CLI, the whole startup gap to OrbStack (2026-10-09 OrbStack run).
-            if #available(macOS 26.0, *) {
-                Task.immediate { await self.start() }
-            } else {
-                Task { await self.start() }
-            }
+            Task.immediate { await self.start() }
         }
         if config.checkUpdatesOnStartup && !isPreview {
             scheduleStartupUpdateCheck(engineAutostarts: !needsOnboarding)
@@ -397,6 +399,10 @@ final class EngineController {
     /// A failure at any step costs nothing it doesn't have to: the download and checks run
     /// while the engine keeps serving; a stop that can't be confirmed abandons the update
     /// (never swap under a live VM); a failed swap restarts the engine on the old build.
+    /// Set by `MachineController`: settle every VM the way a `.update` quit would, returning
+    /// whether all are down. A sibling hook, not a member, so the engine stays VM-agnostic.
+    @ObservationIgnored var settleMachinesForUpdate: (() async -> Bool)?
+
     func applyUpdate() {
         guard !updateInProgress, !isEngineOwned, !isTerminating else { return }
         updateInProgress = true
@@ -409,6 +415,7 @@ final class EngineController {
         let staged = await withCheckedContinuation { (cont: CheckedContinuation<Updater.StagedUpdate?, Never>) in
             DispatchQueue.global(qos: .userInitiated).async { cont.resume(returning: Updater.stageLatestUpdate()) }
         }
+        // A refused/failed stage (no asset, bad signature, …) re-checks so the reason surfaces.
         guard let staged else { updateInProgress = false; await checkForUpdates(); return }
         // Re-check: the download can take minutes, and the user may have started a workspace
         // operation or quit meanwhile.
@@ -419,10 +426,25 @@ final class EngineController {
         // Every way out except the relaunch hands the controls back. Not a `defer`: after
         // `NSApp.terminate` the app is still shutting down, and must not show Start again.
         func abandon() { engineOwner = nil; updateInProgress = false }
+        // VMs first, in this process: a VM still running when the new build launches holds
+        // its bundle's run.lock there, and a macOS guest's prompt would come from the old app.
+        if let settle = settleMachinesForUpdate, !(await settle()) {
+            Log.warn("update: a VM did not stop — update abandoned")
+            Updater.discard(staged); abandon(); return
+        }
+        // A logout can land during the settle (the delegate accepts only that terminate while
+        // an update runs): it owns the engine stop now, and no install may race its exit.
+        // Controls stay as they are — the process is going.
+        guard !isTerminating else {
+            Log.info("update: app terminating — update abandoned"); Updater.discard(staged); return
+        }
         let wasRunning = state.isOn || state.isBusy
         guard await performStop() else {
             // The VM is still alive on its data disk; performStop latched the failure.
             Updater.discard(staged); abandon(); return
+        }
+        guard !isTerminating else {
+            Log.info("update: app terminating — update abandoned"); Updater.discard(staged); return
         }
         let installed = await withCheckedContinuation { (cont: CheckedContinuation<Bool, Never>) in
             DispatchQueue.global(qos: .userInitiated).async { cont.resume(returning: Updater.install(staged)) }
@@ -432,7 +454,14 @@ final class EngineController {
             if wasRunning { await performStart() }
             return
         }
+        // A logout can also land during the install. The new build is already on disk, so keep
+        // it, but don't `open -n` it into a dying session: it would resume every VM in
+        // resumeOnLaunch there, spending each saved state. The next login launches it.
+        guard !isTerminating else {
+            Log.info("update: app terminating — installed, relaunch skipped"); return
+        }
         Updater.relaunch(staged)
+        updateRelaunching = true
         NSApp.terminate(nil)
     }
 
@@ -643,16 +672,9 @@ final class EngineController {
                       + "reopen Velox.")
                 return
             }
-            // Keep macOS App Nap from throttling the embedded VM while Velox is
-            // backgrounded (you're working in another app and the engine has real work
-            // to do). A napped process has its threads — including the VM's vCPUs —
-            // timer-throttled and pushed to efficiency cores, so a build/heavy container
-            // crawls exactly when it shouldn't. Hold a user-initiated activity for the
-            // engine's lifetime; `AllowingIdleSystemSleep` so the Mac can still sleep
-            // when idle (the guest pauses and ClockSync re-syncs on wake).
-            engineActivity = ProcessInfo.processInfo.beginActivity(
-                options: [.userInitiatedAllowingIdleSystemSleep],
-                reason: "Velox container engine is running")
+            // Keep App Nap from throttling the embedded VM while Velox is backgrounded,
+            // for the engine's lifetime (the one shared activity, `AppActivity`).
+            AppActivity.shared.hold(.engine, true)
             startedAt = Date()
             state = .running
             // Stamp the first successful boot. From here on a missing disk for this
@@ -706,7 +728,27 @@ final class EngineController {
     /// lock-guarded, `VMManager.stopGracefully` completes on the VM queue), and the
     /// blocking route removal stays off the main thread. `completion` fires on a
     /// background queue.
+    ///
+    /// One teardown at a time: a second caller — a logout's `shutdownForTerminate` landing
+    /// while the updater's `performStop` is still flushing — joins the one in flight rather
+    /// than flushing and powering off the same VM a second time (§14).
     private nonisolated func teardown(completion: @escaping @Sendable () -> Void) {
+        let joined = teardownWaiters.withLock { waiters -> Bool in
+            if waiters != nil { waiters!.append(completion); return true }
+            waiters = [completion]
+            return false
+        }
+        if joined { Log.info("engine: stop already in flight — joining"); return }
+        runTeardown { [teardownWaiters] in
+            for waiter in teardownWaiters.withLock({ w in defer { w = nil }; return w ?? [] }) {
+                waiter()
+            }
+        }
+    }
+    /// Completions waiting on the teardown in flight; nil when none is running.
+    private nonisolated let teardownWaiters = Locked<[@Sendable () -> Void]?>(nil)
+
+    private nonisolated func runTeardown(completion: @escaping @Sendable () -> Void) {
         DispatchQueue.global(qos: .userInitiated).async { [manager, runtimeBox, napGateBox, napInFlight] in
             // A fully napped engine has no VM to flush — just the socket to give back. (Mid-nap
             // there is no gate yet, and the stop below waits for the VM the nap is powering off.)
@@ -848,10 +890,7 @@ final class EngineController {
         isResourceSaving = false
         portIssues.clear()
         startedAt = nil
-        if let engineActivity {
-            ProcessInfo.processInfo.endActivity(engineActivity)
-            self.engineActivity = nil
-        }
+        AppActivity.shared.hold(.engine, false)
         let outcome = await withCheckedContinuation { (cont: CheckedContinuation<EngineNap.Outcome, Never>) in
             EngineNap.stop(runtime: runtime, manager: manager, deadline: Self.stopDeadline,
                            onDemand: { [weak self] in Task { @MainActor in await self?.wake() } }) {
@@ -1297,10 +1336,7 @@ final class EngineController {
         startedAt = nil
         napGateBox.withLock { $0?.close(); $0 = nil }
         wakeRequested = false
-        if let engineActivity {
-            ProcessInfo.processInfo.endActivity(engineActivity)
-            self.engineActivity = nil
-        }
+        AppActivity.shared.hold(.engine, false)
         // Shared plumbing teardown (watcher, named access, forwarders, conduit pool,
         // clock sync, proxy) — idempotent; also removes host routes so none dangle.
         runtime?.stop()
@@ -1463,5 +1499,34 @@ final class EngineController {
         }
         Log.warn("dockerd did not respond within 30s")
         return false
+    }
+}
+
+/// The process's one App Nap activity (§10), shared by the engine and the user's VMs: a napped
+/// process has its threads — the engine's and every VM's vCPU and device queues — timer-throttled
+/// and pushed to efficiency cores, so a build or a guest crawls exactly when Velox is in the
+/// background. It begins when the first holder runs and ends when the last stops;
+/// `AllowingIdleSystemSleep`, so the Mac can still sleep when idle (guests pause, the engine's
+/// ClockSync re-syncs on wake).
+@MainActor
+final class AppActivity {
+    static let shared = AppActivity()
+
+    enum Holder: Hashable { case engine, machines }
+
+    private var holders: Set<Holder> = []
+    private var token: NSObjectProtocol?
+
+    /// Idempotent per holder: holding twice or releasing twice changes nothing.
+    func hold(_ holder: Holder, _ running: Bool) {
+        if running { holders.insert(holder) } else { holders.remove(holder) }
+        if !holders.isEmpty, token == nil {
+            token = ProcessInfo.processInfo.beginActivity(
+                options: [.userInitiatedAllowingIdleSystemSleep],
+                reason: "Velox engine or virtual machines are running")
+        } else if holders.isEmpty, let token {
+            ProcessInfo.processInfo.endActivity(token)
+            self.token = nil
+        }
     }
 }

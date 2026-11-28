@@ -60,7 +60,7 @@ struct WorkspacesSection: View {
             HStack(spacing: 4) {
                 Text("Workspaces")
                 Spacer(minLength: 8)
-                AddWorkspaceButton { engine.workspacePanel.begin(.create) }
+                SidebarAddButton(help: "New workspace") { engine.workspacePanel.begin(.create) }
                     .disabled(engine.isEngineOwned)
             }
             // A section header stretches to the row's trailing edge, so a bare `Spacer()`
@@ -117,35 +117,6 @@ struct WorkspacesSection: View {
         panel.message = "Choose a folder to hold “\(workspace.name)” (data.img)"
         guard panel.runModal() == .OK, let dir = panel.url else { return }
         Task { await engine.performMove(workspace, to: dir) }
-    }
-}
-
-/// The "+" in the section header.
-///
-/// Split out because a bare `Image` in a `.plain` button is a ~10pt hit target with no
-/// feedback — it reads as decoration rather than a control. The padding gives it a real
-/// target, and the hover fill is what tells you it is one.
-private struct AddWorkspaceButton: View {
-    let action: () -> Void
-    @State private var hovering = false
-    @Environment(\.isEnabled) private var isEnabled
-
-    var body: some View {
-        Button(action: action) {
-            Image(systemName: "plus")
-                .font(.caption.weight(.semibold))
-                .frame(width: 13, height: 13)          // square, so the hover fill isn't oblong
-                .padding(3)
-                .background(
-                    RoundedRectangle(cornerRadius: 4, style: .continuous)
-                        .fill(hovering && isEnabled ? AnyShapeStyle(.quaternary)
-                                                    : AnyShapeStyle(.clear)))
-                .contentShape(RoundedRectangle(cornerRadius: 4, style: .continuous))
-        }
-        .buttonStyle(.plain)
-        .foregroundStyle(.secondary)
-        .onHover { hovering = $0 }
-        .help("New workspace")
     }
 }
 

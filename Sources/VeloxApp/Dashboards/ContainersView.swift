@@ -829,10 +829,9 @@ private struct PortLink: View {
 }
 
 /// Status capsule with NATIVE uptime ("Up 12 seconds" → "Up 5 minutes"),
-/// re-rendered from the container's lifecycle anchor (dockerd's StartedAt) by a
-/// `TimelineView` on `UptimeTickSchedule`: second ticks only during the first
-/// minute of uptime, minute ticks after — only while visible, no per-second churn
-/// on settled rows; the anchor itself refreshes only on lifecycle events. Until
+/// re-rendered from the container's lifecycle anchor (dockerd's StartedAt) by the
+/// shared `UptimeLabel` (second ticks in the first minute, minute ticks after, only
+/// while visible); the anchor itself refreshes only on lifecycle events. Until
 /// the anchor lands (a beat after a transition), Docker's pre-rendered status
 /// string fills in. Stopped containers just say "Stopped" — exit code + when
 /// live in the hover tooltip.
@@ -858,10 +857,8 @@ struct UptimeBadge: View {
     @ViewBuilder
     private var content: some View {
         if container.isRunning, let date = validAnchor?.date {
-            TimelineView(UptimeTickSchedule(start: date)) { context in
-                Text(verbatim: "Up " + Format.containerUptime(since: date, now: context.date)
-                              + (container.isUnhealthy ? " · unhealthy" : ""))
-            }
+            UptimeLabel(since: date, prefix: "Up ",
+                        suffix: container.isUnhealthy ? " · unhealthy" : "")
         } else if container.state == "exited" {
             Text("Stopped")
         } else {
@@ -882,36 +879,29 @@ struct UptimeBadge: View {
     }
 }
 
-/// Tick schedule matching the badge text's resolution: every second while the
-/// container is in its first minute of uptime (the only window where seconds are
-/// rendered), then once a minute. Rows older than a minute never wake per-second,
-/// and TimelineView only ticks while the badge is on screen.
-private struct UptimeTickSchedule: TimelineSchedule {
-    let start: Date
-
-    func entries(from startDate: Date, mode: Mode) -> AnyIterator<Date> {
-        let cutover = start.addingTimeInterval(60)
-        var next = startDate
-        return AnyIterator {
-            defer { next = next.addingTimeInterval(next < cutover ? 1 : 60) }
-            return next
-        }
-    }
-}
-
 /// Capsule for an action in flight ("Stopping…"), with a small spinner. Shown in
-/// place of `StatusBadge` until the action completes.
+/// place of `StatusBadge` until the action completes. Also the VM table's busy capsule.
 struct PendingBadge: View {
-    let action: PendingAction
+    let label: String
+    let tint: Color
+
+    init(label: String, tint: Color) {
+        self.label = label
+        self.tint = tint
+    }
+
+    init(action: PendingAction) {
+        self.init(label: action.label, tint: action.tint)
+    }
 
     var body: some View {
         HStack(spacing: 4) {
-            ProgressView().controlSize(.mini).tint(action.tint)
-            Text(action.label).font(.caption).lineLimit(1)
+            ProgressView().controlSize(.mini).tint(tint)
+            Text(label).font(.caption).lineLimit(1)
         }
         .padding(.horizontal, 7).padding(.vertical, 2)
-        .background(action.tint.opacity(0.16), in: Capsule())
-        .foregroundStyle(action.tint)
+        .background(tint.opacity(0.16), in: Capsule())
+        .foregroundStyle(tint)
     }
 }
 

@@ -109,6 +109,8 @@ private struct GeneralPane: View {
                 Text("Alerts when a container exits with an error.")
             }
 
+            MachinesSettingsSection(config: $config)
+
             Section {
                 Toggle("Check for updates on startup", isOn: $config.checkUpdatesOnStartup)
                 LabeledContent("Status") { updateControls }
@@ -191,6 +193,102 @@ private struct GeneralPane: View {
                 .controlSize(.small)
                 .disabled(engine.checkingForUpdate || engine.updateInProgress)
             }
+        }
+    }
+}
+
+/// Settings → General → Virtual Machines: the quit policy (`QuitPlan.Policy`, applied live at
+/// quit time — never part of `bootSignature`) and where the New VM sheet starts. Both are plain
+/// `VeloxConfig` fields and persist through the same config write-through as the rest of Settings.
+private struct MachinesSettingsSection: View {
+    @Binding var config: VeloxConfig
+    @State private var choosingFolder = false
+
+    var body: some View {
+        Section {
+            Picker("When quitting", selection: $config.machineQuitPolicy) {
+                ForEach(QuitPlan.Policy.allCases, id: \.self) { policy in
+                    Text(policy.label).tag(policy)
+                }
+            }
+            LabeledContent("Default folder") {
+                HStack(spacing: 8) {
+                    Text(folderLabel)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1).truncationMode(.middle)
+                        .help(config.machineFolderURL.path)
+                    Button("Change…") { choosingFolder = true }
+                        .controlSize(.small)
+                    if config.machineFolder != nil {
+                        Button("Reset") { config.machineFolder = nil }
+                            .controlSize(.small)
+                    }
+                }
+            }
+            RestoreImageCacheRow()
+        } header: {
+            Text("Virtual Machines")
+        } footer: {
+            Text(footer)
+        }
+        .fileImporter(isPresented: $choosingFolder, allowedContentTypes: [.folder]) { result in
+            if case .success(let url) = result { setFolder(url) }
+        }
+    }
+
+    private var footer: String {
+        switch config.machineQuitPolicy {
+        case .keepRunning: return "VMs keep running in the menu bar."
+        case .suspend: return "Unsupported VMs shut down instead."
+        case .shutDown: return "VMs shut down on quit."
+        }
+    }
+
+    private var folderLabel: String {
+        let path = config.machineFolderURL.path
+        let home = FileManager.default.homeDirectoryForCurrentUser.path
+        return path.hasPrefix(home + "/") ? "~" + path.dropFirst(home.count) : path
+    }
+
+    /// The default location reads as `nil`, so moving `~/.velox` later still follows it.
+    private func setFolder(_ url: URL) {
+        let picked = url.standardizedFileURL
+        config.machineFolder = picked.path == Paths.machines.standardizedFileURL.path
+            ? nil : picked.path
+    }
+}
+
+/// Settings → Virtual Machines: the IPSW cache's size and a Clear button. Both go through
+/// `MacInstaller` (the cache's one owner), which skips images an install or download is using.
+/// Read off the main thread on appear and after a clear — no timer (§8).
+private struct RestoreImageCacheRow: View {
+    @State private var bytes: Int64?
+    @State private var clearing = false
+
+    var body: some View {
+        LabeledContent("macOS images") {
+            HStack(spacing: 8) {
+                Text(bytes.map { ByteCountFormatter.string(fromByteCount: $0, countStyle: .file) } ?? "—")
+                    .foregroundStyle(.secondary)
+                    .monospacedDigit()
+                Button("Clear") { clear() }
+                    .controlSize(.small)
+                    .disabled(clearing || (bytes ?? 0) == 0)
+            }
+        }
+        .task { await refresh() }
+    }
+
+    private func refresh() async {
+        bytes = await Task.detached(priority: .utility) { MacInstaller.cacheSize() }.value
+    }
+
+    private func clear() {
+        clearing = true
+        Task {
+            _ = await Task.detached(priority: .utility) { MacInstaller.clearCache() }.value
+            await refresh()
+            clearing = false
         }
     }
 }
@@ -337,7 +435,7 @@ private struct DiskUsageRow: View {
     }
 }
 
-/// Nested virtualization (KVM inside the guest) — restart-required, M3+/macOS 15.
+/// Nested virtualization (KVM inside the guest) — restart-required, M3+.
 private struct NestedVirtualizationSection: View {
     @Binding var config: VeloxConfig
     private let supported = VMConfiguration.nestedVirtualizationSupported
@@ -377,42 +475,6 @@ private struct ResourceSaverSection: View {
             Text(ResourceSaver.modeForThisOS == .nap
                  ? "Stops the idle engine. Resumes on demand."
                  : "Frees memory while no containers run.")
-        }
-    }
-}
-
-/// A labeled integer slider used across the Resources pane.
-private struct IntSlider: View {
-    @Binding var value: Int
-    let range: ClosedRange<Int>
-    var step: Int = 1
-    let unit: String
-
-    var body: some View {
-        HStack {
-            // `Slider(step:)` counts from the lower bound (a 64 GB step over 8… lands on 72,
-            // 136, 200), so the setter also snaps to whole multiples of `step`.
-            Slider(value: Binding(
-                get: { Double(value) },
-                set: { value = min(range.upperBound, max(range.lowerBound,
-                                                         Int(($0 / Double(step)).rounded()) * step)) }),
-                in: Double(range.lowerBound)...Double(range.upperBound),
-                step: Double(step))
-            Text("\(value) \(unit)")
-                .monospacedDigit().frame(width: 92, alignment: .trailing)
-        }
-    }
-}
-
-private struct RestartBanner: View {
-    @Environment(EngineController.self) private var engine
-    var body: some View {
-        HStack {
-            Image(systemName: "exclamationmark.triangle.fill").foregroundStyle(.orange)
-            Text("Changes apply after the engine restarts.")
-            Spacer()
-            Button("Restart Engine") { Task { await engine.restart() } }
-                .disabled(engine.state.isBusy)
         }
     }
 }

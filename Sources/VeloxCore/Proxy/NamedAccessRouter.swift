@@ -75,29 +75,6 @@ public final class NamedAccessRouter: @unchecked Sendable {
         if wait { queue.sync(execute: removeAll) } else { queue.async(execute: removeAll) }
     }
 
-    /// Networks the host itself is on (IPv4, from `getifaddrs`), as (network, mask) pairs.
-    /// A docker bridge subnet that overlaps one of these must never be routed to the guest.
-    private static func hostNetworks() -> [(net: UInt32, mask: UInt32)] {
-        var head: UnsafeMutablePointer<ifaddrs>?
-        guard getifaddrs(&head) == 0, let first = head else { return [] }
-        defer { freeifaddrs(head) }
-        var out: [(UInt32, UInt32)] = []
-        for ifa in sequence(first: first, next: { $0.pointee.ifa_next }) {
-            guard let addr = ifa.pointee.ifa_addr, addr.pointee.sa_family == UInt8(AF_INET),
-                  let netmask = ifa.pointee.ifa_netmask,
-                  ifa.pointee.ifa_flags & UInt32(IFF_UP) != 0 else { continue }
-            let ip = addr.withMemoryRebound(to: sockaddr_in.self, capacity: 1) {
-                UInt32(bigEndian: $0.pointee.sin_addr.s_addr)
-            }
-            let mask = netmask.withMemoryRebound(to: sockaddr_in.self, capacity: 1) {
-                UInt32(bigEndian: $0.pointee.sin_addr.s_addr)
-            }
-            guard mask != 0, ip != 0 else { continue }
-            out.append((ip & mask, mask))
-        }
-        return out
-    }
-
     /// True when `cidr` overlaps a network this Mac is already on.
     ///
     /// dockerd hands us whatever subnet a network was created with, and we route it to the
@@ -106,18 +83,13 @@ public final class NamedAccessRouter: @unchecked Sendable {
     /// route and divert that traffic into the VM. The porthelper's RFC-1918 check is no
     /// defence: a home LAN *is* RFC-1918. Velox's own pools (172.17+/16) never collide, so
     /// refusing an overlap costs nothing real.
-    private static func overlaps(_ cidr: String, _ hosts: [(net: UInt32, mask: UInt32)]) -> Bool {
-        let parts = cidr.split(separator: "/", omittingEmptySubsequences: false)
-        guard parts.count == 2, let plen = Int(parts[1]), plen >= 0, plen <= 32 else { return true }
-        var a = in_addr()
-        guard String(parts[0]).withCString({ inet_pton(AF_INET, $0, &a) }) == 1 else { return true }
-        let ip = UInt32(bigEndian: a.s_addr)
-        let mask: UInt32 = plen == 0 ? 0 : ~UInt32(0) << (32 - plen)
-        let net = ip & mask
-        return hosts.contains { host in
-            let common = host.mask & mask          // the coarser of the two masks
-            return (host.net & common) == (net & common)
-        }
+    ///
+    /// The host networks come from `IPv4Subnet.hostInterfaces()` and the rule is
+    /// `IPv4Subnet.overlaps` — the same pair vmnet machine networks use (§10). An unparsable
+    /// subnet counts as overlapping: refuse rather than route something we can't read.
+    private static func overlaps(_ cidr: String, _ hosts: [IPv4Subnet]) -> Bool {
+        guard let subnet = IPv4Subnet(cidr: cidr) else { return true }
+        return subnet.overlapsAny(hosts)
     }
 
     /// Every IPv4 **network** route currently installed on this Mac: `"a.b.c.d/len"` → the set
@@ -199,7 +171,7 @@ public final class NamedAccessRouter: @unchecked Sendable {
         guard !missing.isEmpty || !routed.subtracting(desired).isEmpty else { return }
         // Read the host's networks and the routing table ONCE for the whole pass. `overlapsHost`
         // used to run a fresh `getifaddrs()` twice per subnet.
-        let hosts = Self.hostNetworks()
+        let hosts = IPv4Subnet.hostInterfaces()
         let present = missing.isEmpty ? [:] : Self.installedRoutes()
         for s in missing where Self.overlaps(s, hosts) {
             if warnedOverlap.insert(s).inserted {

@@ -1,6 +1,7 @@
 import SwiftUI
 
-/// The resource dashboards (and the engine log) reachable from the sidebar.
+/// The resource dashboards, the engine log and the Virtual Machines pane, reachable from the
+/// sidebar. `.machines` is always This Mac and works with the engine stopped.
 enum SidebarItem: String, Hashable, CaseIterable, Identifiable {
     case overview
     case containers
@@ -8,6 +9,7 @@ enum SidebarItem: String, Hashable, CaseIterable, Identifiable {
     case volumes
     case networks
     case engineLogs
+    case machines
 
     var id: String { rawValue }
 
@@ -19,6 +21,7 @@ enum SidebarItem: String, Hashable, CaseIterable, Identifiable {
         case .volumes:    return "Volumes"
         case .networks:   return "Networks"
         case .engineLogs: return "Engine Logs"
+        case .machines:   return "Virtual Machines"
         }
     }
 
@@ -30,6 +33,7 @@ enum SidebarItem: String, Hashable, CaseIterable, Identifiable {
         case .volumes:    return "externaldrive"
         case .networks:   return "network"
         case .engineLogs: return "doc.text.magnifyingglass"
+        case .machines:   return "desktopcomputer"
         }
     }
 }

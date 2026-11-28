@@ -40,6 +40,21 @@ public enum VeloxError: Error, CustomStringConvertible, LocalizedError {
     /// The remote-host manifest exists but couldn't be parsed. Same reasoning as the
     /// workspace manifest: refuse rather than silently present an empty host list.
     case remoteHostManifestUnreadable(String)
+    /// A virtual-machine operation couldn't proceed; the string is the user-facing reason.
+    case machine(String)
+    /// The VM manifest exists but couldn't be parsed. Same reasoning as the workspace
+    /// manifest: refuse rather than present an empty list (bundles self-describe, so the
+    /// user can re-add them after moving the damaged file aside).
+    case machineManifestUnreadable(String)
+    /// The vmnet network manifest exists but couldn't be parsed. Refuse rather than present
+    /// "no networks" (a VM's network would look deleted); the user may quarantine it.
+    case machineNetworkManifestUnreadable(String)
+    /// The named VM's bundle is held by a running VM (its `run.lock`), so its disks and
+    /// checkpoints must not be touched (CLAUDE.md §11: never mutate an open disk).
+    case machineInUse(String)
+    /// A VM's disk image is gone (e.g. its drive is unplugged). Refuse to boot rather than
+    /// create a blank one in its place.
+    case machineDiskMissing(URL)
 
     public var description: String {
         switch self {
@@ -78,6 +93,20 @@ public enum VeloxError: Error, CustomStringConvertible, LocalizedError {
             return "The remote host list at \(Paths.remoteHostManifest.path) couldn't be read "
                 + "(\(detail)). A backup of the last good copy is alongside it as "
                 + "hosts.json.bak."
+        case .machine(let message):
+            return message
+        case .machineManifestUnreadable(let detail):
+            return "The virtual machine list at \(Paths.machineManifest.path) couldn't be read "
+                + "(\(detail)). A backup of the last good copy is alongside it as "
+                + "machines.json.bak."
+        case .machineNetworkManifestUnreadable(let detail):
+            return "The network list at \(Paths.machineNetworkManifest.path) couldn't be read "
+                + "(\(detail)). A backup of the last good copy is alongside it as "
+                + "networks.json.bak."
+        case .machineInUse(let name):
+            return "“\(name)” is running. Shut it down first."
+        case .machineDiskMissing(let url):
+            return "Disk not found at \(url.path). The drive holding it may be disconnected."
         }
     }
 

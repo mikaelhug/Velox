@@ -64,7 +64,7 @@ the raw values and a runnable harness in
 
 ## Install
 
-Requires **macOS 15+ on Apple Silicon**. Guest kernel, rootfs, engine and the
+Requires **macOS 27+ on Apple Silicon**. Guest kernel, rootfs, engine and the
 `docker` client are all bundled.
 
 ```bash
@@ -164,6 +164,34 @@ Workspaces stay a *this Mac* feature: a workspace is Velox's own data disk, whil
 remote host runs its own engine against its own storage. Removing a host from Velox
 removes it from the sidebar and nothing else — its containers, images and volumes
 are untouched.
+
+## Virtual Machines
+
+Velox also runs **macOS and Linux virtual machines** (macOS 27+, Apple Silicon), in the same
+app, on the same `Virtualization.framework`. **Virtualization › Virtual Machines** in the
+sidebar lists every VM on the Mac: the Docker engine, your Velox VMs and, read-only, VMs
+other apps (UTM, Tart, VirtualBuddy…) are running, with live CPU and memory (and the IP, for
+Velox VMs).
+
+- **New VM…**: the latest macOS (optionally with the account set up, so it boots straight to
+  the desktop — nothing is stored), an `.ipsw`, or any ARM64 Linux ISO.
+- **Checkpoints and suspend**: save a running VM and resume it later, or take a checkpoint and
+  revert to it. Disk copies are instant `clonefile` clones that grow only as the guest writes;
+  a suspend or live checkpoint also stores the VM's memory (about its RAM size each).
+- **Settings**: CPU, memory, disks (add, grow), display, shared folders, Rosetta for Linux,
+  clipboard, sound, Secure Boot, network. **Duplicate** is instant on APFS and gives the copy
+  a new identity; **Move…** relocates a VM to another folder or drive.
+- **IP and SSH**: the table shows each Velox VM's address; *Copy SSH Command* puts `ssh <ip>`
+  on the clipboard.
+- A VM is one `.veloxvm` package (Finder shows it as one file; double-click to open it).
+  Closing a VM's window never stops the VM, and quitting Velox with VMs running keeps them
+  running in the menu bar (Settings › Virtual Machines picks Suspend or Shut down instead).
+- VMs run inside the Velox app: a crash or Force Quit of Velox is a power cut for every
+  running VM.
+- From scripts: `velox vm ls`, `velox vm open <name>`, or `open velox://vm/<id>` (also `…/start`, `…/stop`).
+
+USB passthrough and bridged networking need a signed build with a provisioning profile;
+an ad-hoc build shows them greyed out. Windows guests are out of scope.
 
 ## Published ports
 
@@ -311,8 +339,7 @@ Apple's [`container`](https://github.com/apple/container) validates the same
 architecture (kernel.org kernel, tiny init, Swift on Virtualization.framework)
 but speaks no Docker API — compose and Docker tooling don't work — and its
 VM-per-container model can't share named volumes and pays a VM boot per
-container. Velox is a *Docker engine*: one shared VM, the real API, and it
-runs on macOS 15, not just 26.
+container. Velox is a *Docker engine*: one shared VM and the real API.
 
 ## Build from source
 

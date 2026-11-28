@@ -10,5 +10,13 @@
     -->
     <key>com.apple.security.virtualization</key>
     <true/>
+
+    <!--
+      Host microphone into a guest (VZHostAudioInputStreamSource) under the hardened runtime
+      of a Developer-ID build; pairs with NSMicrophoneUsageDescription in Info.plist. Not a
+      restricted key, so ad-hoc builds may carry it too.
+    -->
+    <key>com.apple.security.device.audio-input</key>
+    <true/>
 </dict>
 </plist>

@@ -174,6 +174,28 @@ pull a newer build. It is backed by `velox update`:
 - `velox update --apply` downloads and installs the new release.
 - Any UI added later must wire its "Update" button to this same code path
   (`Updater` in `Sources/VeloxCore/Support/Updater.swift`) — do not fork the logic.
+- **Raising the minimum macOS is a two-release sequence.** The updater refuses a bundle whose
+  `LSMinimumSystemVersion` the running Mac can't meet (`Updater.meetsMinimumSystem`). That
+  refusal must already be in a **published** release before any release that raises
+  `LSMinimumSystemVersion` (`Scripts/build-app.sh`) or `Package.swift`'s platform: an older
+  client's updater has no OS check and would install an app that can't launch. Ship the check
+  first (own commit, own release), then the bump. Note version-watch (§9) tags `main` weekly,
+  so a bump merged to `main` ships within a week whether or not a human cuts a release.
+  **Enforced by `Scripts/check-min-os-order.sh`**, run fail-closed in `release.yml` (job
+  `min-os-order`, which every build/publish job needs; compares against the previous `v*`
+  tag, not the one being released) and in `version-watch.yml` before the tag/fast-forward:
+  it fails when either minimum is raised and that base tag's `Updater.swift` lacks
+  `meetsMinimumSystem`, and on a shallow clone or missing tag (checkouts use `fetch-depth: 0`).
+  Run it locally with `bash Scripts/check-min-os-order.sh` before merging such a change.
+  **The sequence does not protect a client that skips the intermediate release.** The updater
+  fetches `releases/latest` only, so a client still on a pre-check build (e.g. v1.13.0) that
+  first updates after the bump goes straight to the raised-minimum release, and its old
+  `Updater` installs any `.zip` with no OS check: on an older Mac that is an app that can't
+  launch. The script only proves the check is *published*, not that clients have *taken* it.
+  So leave a real gap (weeks, not the next weekly tag) between the check's release and the
+  bump, and say in the bump's release notes that a Mac below the new minimum must stay on the
+  previous version. Clients that skip the whole gap are not protected; nothing can fix that
+  from the new side.
 
 ## 4. Custom kernel built from kernel.org source (for VirtioFS / Rosetta)
 
@@ -315,6 +337,9 @@ connections stall and serialize on the VM queue.
   `followingDocker` (waits, never resumes), both `EngineDockerClient`s that outlive every nap.
   And a stopped container dockerd would restart on boot (`always`,
   `on-failure` with a non-zero exit) vetoes the stop rather than being resurrected by it.
+  **Balloon mode (`Mode.balloon`) is an env-override diagnostic only**: with the macOS 27
+  minimum it is reachable solely via `VELOX_RESOURCE_SAVER_MODE=balloon`. Deleting it is an
+  engine change, deferred to a change gated on `docs/bench/run.sh all` — don't extend it.
 - The **informer rule:** the event is only the *trigger*; a full reconcile (the
   `containers()` list) is the source of truth, re-run on every (re)connect — so a
   missed event or a daemon restart self-heals. Never trust event deltas alone.
@@ -326,6 +351,12 @@ connections stall and serialize on the VM queue.
   changes — and container uptime in the GUI renders from per-transition lifecycle
   anchors via a visible-only minute-tick TimelineView, not a re-list.) If you find yourself
   adding a repeating timer to *check* something, find the event instead.
+- **One sanctioned measurement tick: the VM stats sampler** (`MachineStatsSampler`). Another
+  process's CPU time has no push, so a ~1 Hz `proc_pid_rusage` of the *known* VM pids runs —
+  only while a visible view retains it (`RetainGate`) and at least one pid is known. It
+  measures; it never discovers. Which VM processes exist stays event-driven (KVO on
+  `NSWorkspace.runningApplications`, a `DispatchSource` exit watch per process, our own
+  starts), and nothing reads state off the tick. Off screen, nothing ticks.
 - Do NOT hand-roll raw-socket HTTP against the docker socket for streaming; use
   `DockerClient` (it handles persistent streams + cancellation correctly). A
   raw-socket `/events` reader through the proxy churns connections and breaks it.
@@ -381,6 +412,13 @@ this is the single exception to "releasing is opt-in" (see the binding blockquot
 - Reuses, never forks: the same `versions.env` single source of truth (§2), the same
   `gen-versions.sh` codegen, and the same `release.yml` cache-key recipe. Don't add a
   second release path or hard-code versions outside `versions.env`.
+- **It releases whatever is on `main`.** A minimum-macOS raise must not land on `main` until
+  the release carrying `Updater.meetsMinimumSystem` is already published (§3). The `ship` job
+  runs `Scripts/check-min-os-order.sh` on the validated commit before tagging, so such a bump
+  now blocks the weekly release instead of shipping — but it also blocks every Docker/kernel
+  CVE bump until main is fixed, so don't merge it early. Passing that check is not enough
+  either: leave the gap §3 asks for, since a client that skips the check's release is not
+  protected.
 
 ## 10. One mechanism per job — never a second implementation
 
@@ -551,6 +589,86 @@ local-engine features and are hidden for remote hosts.
 ## 13. GUI text
 
 - Keep UI text (labels, hints, messages) very short and professional. No long sentences in the GUI.
+
+## 14. Virtual Machines: one bundle = one VM, VZ only, nothing stored but files
+
+A **Virtual Machine** is a user's own macOS or ARM64-Linux guest on `Virtualization.framework`,
+shown beside the engine. It stays lean only while these hold:
+
+- **A VM IS a `.veloxvm` bundle.** `MachineBundle` is the one path builder for its contents
+  (`config.json`, `Disks/`, aux storage / NVRAM, `Suspended.vzvmsave`, `Checkpoints/`,
+  `run.lock`) — nothing else composes those paths (the `Workspace.dataDiskURL` rule, §11).
+  `machines.json` (under `machines.lock`, the §11 manifest discipline) only lists bundles; a
+  bundle self-describes, so a dropped row can always be re-added. Duplicate checks go through
+  `PathCollision` — the one check `WorkspaceStore` uses too.
+- **VM disks are §7 disks.** Raw sparse files attached `.cached` + `.fsync`, created through
+  `Storage` — never ASIF, never `.none`. Checkpoints and reverts are `clonefile(2)` only
+  (`Storage.cloneDataDisk(requireClone: true)`); a volume without clones greys them out.
+  Duplicate and Relocate may fall back to a full sparse copy (another or non-APFS volume), but
+  the GUI warns first (`duplicateIsInstant` / `relocationPreflight`) — never a silent copy.
+- **The bundle's `run.lock` is held from start to confirmed stop.** Every disk, checkpoint,
+  revert, duplicate, move or delete takes it first (§11: never mutate a disk a VM has open). A
+  writer that may run beside a live VM changes `config.json` only through
+  `MachineBundle.updateSpec` (field-wise, under `config.lock`), never a whole in-memory spec.
+- **VMs run in the app process, each on its own private serial queue** (`VMManager(label:)`,
+  the engine's mechanism — no second VM wrapper, §10). Never form a VM-queue closure in a
+  `@MainActor` context (it traps), and pass only Sendable values across. So a crash or Force
+  Quit of Velox.app is a power cut for every running VM.
+- **Binding quit path.** On the terminate path, `MachineController.settle(_:completion:)`
+  settles VMs with plain GCD on each VM queue (beside the engine's `shutdownForTerminate`), and
+  `AppTerminationDelegate` replies through `replyOnMainRunLoop` (`RunLoop.main.perform` in
+  `.common`/`.modalPanel` + `CFRunLoopWakeUp`); its `armWatchdog` timer runs in `.modalPanel`
+  too and re-arms while a macOS guest awaits the user (`awaitingUser`, held for the whole
+  ask/keep-waiting loop). Never `DispatchQueue.main` or a MainActor `Task` there — the main
+  queue does not drain during termination. Every Shut Down is `requestStop` → deadline → a
+  *visible* Force Stop; a VM is never force-stopped silently. A Suspend already in flight is
+  waited for (`MachineLink.whenNotSuspending`), never run twice on one VM; a USB hot-plug in
+  flight likewise (`whenNoHotPlug`), never refused into a Shut Down. So the save slot (Suspend,
+  live checkpoint: `MachineSteps.suspend`/`checkpointLive`) and the hot-plug slot are taken and
+  released **off main**, on VM-queue callbacks — a holder that needs main to let go would wait
+  out the watchdog and power-cut the guest — and the settle keeps `maybeAsking` raised while it
+  waits on either. A second terminate
+  request while a VM may still ask is never answered by blocking main (the prompt needs it):
+  a logout joins the settle in flight (`.terminateLater`, never `.terminateCancel`), an
+  impatient ⌘Q is declined. The updater settles VMs (`settleForUpdate`) *before* stopping the
+  engine and relaunching, and abandons the update if one is still up — never two Velox apps
+  holding one bundle's `run.lock`.
+- **`requestStop` alone is never a stop.** It is a power-button press: a logged-in macOS guest
+  shows its own shutdown dialog and does nothing for 90 s+ (S7), and live Linux ISOs ignore it
+  (S1). Every UI and `QuitPlan` path keeps both Shut Down and Force Stop, and never waits on
+  `requestStop` without a deadline; a VM that can't suspend falls back to `requestStop` →
+  deadline → ask the user.
+- **Saved-state invariant.** A saved state matches exactly one set of disk bytes:
+  `Suspended.vzvmsave` is published only by `MachineSnapshots.commitSavedState`
+  (fingerprinted, and only after every disk + NVRAM/aux store is `Storage.fullFsync`ed while
+  the VM is still paused — `.cached` disks otherwise hold the writes that RAM describes), consulted only through `resumePlan` (a mismatch discards it), deleted after
+  one successful restore, and deleted (`discardSavedState`) before any cold boot, disk or
+  hardware edit, or revert. VZ will restore the same file twice onto moved-on disks — don't let it.
+  A *failed restore* of a fingerprint-matched state never discards it — VZErrorDomain 12
+  included (it is intermittent cross-process, §8): retry a 12 once, then keep the file and fail
+  the start (`ResumeFailedStateKept`); only the user's confirmed Start Fresh
+  (`MachineSession.startFresh`) gives it up. Automatic discards stay limited to a real
+  fingerprint mismatch and a resume failing after the state was consumed.
+- **One entry point per VM edit (§10).** The settings window writes through
+  `MachineOperations.editSpec` (run lock, pending-revert refusal, saved-state consent) —
+  never its own copy of those rules. Add Existing…, a Finder double-click and a drop all go
+  through `MachineOperations.addExisting` (a Finder copy gets a new identity); every
+  `velox://vm/` link is parsed and built by `MachineDeepLink` (VeloxCore — app and CLI).
+- **VM stats are §8's one sanctioned measurement tick** (`MachineStatsSampler`, visible-only
+  via `RetainGate`) — see §8. Nothing else in the VM feature may tick.
+- **Install media is USB.** A Linux ISO is a `VZUSBMassStorageDeviceConfiguration` on the XHCI
+  controller, never in `storageDevices`, so Eject/Insert work at runtime (selftest-pinned).
+- **Other apps' VMs (UTM, Tart, VirtualBuddy, Docker Desktop…) are read-only.** Velox shows
+  their processes and stats; Apple gives no API to control them, so never signal, attach to
+  or edit them. They are discovered by KVO on `NSWorkspace.runningApplications` (plus an exit
+  watch per pid), never a process-table scan on a timer (§8).
+- **No stored credentials.** macOS provisioning (account name/password) goes straight into
+  `VZMacGuestProvisioningOptions` for that one start and is never written anywhere — the §12
+  rule. Signed-only features (USB passthrough, bridged networking) come from the entitlements
+  the build actually got (`Entitlements`, checked at runtime), never a password prompt.
+- **Windows guests are out of scope** — VZ has no TPM and no Windows display driver.
+- **Not yet: `<vm>.vm.velox.local`.** Needs `NameDNSResponder` lifted out of `EngineRuntime` into
+  one shared owner (engine + `MachineController`) first — never a second responder (§10).
 
 ## Build / run quick reference
 

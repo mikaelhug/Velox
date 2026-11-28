@@ -67,6 +67,65 @@ public enum Paths {
         root.appendingPathComponent("hosts.lock")
     }
 
+    /// Default parent of Velox VM bundles (`<name>.veloxvm`). A bundle may live in any folder
+    /// the user picks; the manifest records where.
+    public static var machines: URL {
+        root.appendingPathComponent("machines", isDirectory: true)
+    }
+    /// The VM manifest (`{version, revision, machines}`: bundle id → path, order).
+    public static var machineManifest: URL {
+        root.appendingPathComponent("machines.json")
+    }
+    /// Serializes VM-manifest read-modify-write across processes. Its own lock, like
+    /// `workspaceLock` and `remoteHostLock`, so editing one list never blocks another.
+    public static var machineLock: URL {
+        root.appendingPathComponent("machines.lock")
+    }
+    /// Downloaded macOS restore images (`.ipsw`), kept for reuse across installs. Owned by
+    /// `MacInstaller` (one image kept, backup-excluded, size/clear for Settings) — go through it.
+    public static var ipswCache: URL {
+        root.appendingPathComponent("cache/ipsw", isDirectory: true)
+    }
+
+    /// Canonical form of a file path for collision comparison, with symlinks resolved in
+    /// every component that exists.
+    ///
+    /// Not `resolvingSymlinksInPath()` alone: measured, that resolves NOTHING when the final
+    /// component doesn't exist — and a disk that hasn't been created yet is exactly the case
+    /// a duplicate check guards, because the `fileIdentity` cross-check can only see files
+    /// that exist. Two entries reaching one folder through a symlink would otherwise pass
+    /// validation and collide later. So: walk up to the deepest ancestor that exists, resolve
+    /// that, and re-append the rest. Shared by the workspace and VM manifests.
+    public static func comparablePath(_ url: URL) -> String {
+        let full = url.standardizedFileURL
+        let dir = nearestExisting(full.deletingLastPathComponent())
+        var resolved = dir.resolvingSymlinksInPath()
+        for component in full.pathComponents.dropFirst(dir.pathComponents.count) {
+            resolved.appendPathComponent(component)
+        }
+        return resolved.standardizedFileURL.path
+    }
+
+    /// `url` itself if it exists, else its deepest existing ancestor (at worst `/`). THE walk
+    /// for every probe that needs a real path for something not created yet — volume
+    /// capacity, clone support, same-volume checks, `comparablePath` (§10: one copy).
+    public static func nearestExisting(_ url: URL) -> URL {
+        var dir = url.standardizedFileURL
+        while !FileManager.default.fileExists(atPath: dir.path), dir.path != "/" {
+            dir = dir.deletingLastPathComponent()
+        }
+        return dir
+    }
+
+    /// `"<st_dev>:<st_ino>"` of an existing file (following symlinks), or nil if it doesn't
+    /// exist — the second half of a duplicate check: a hard link or a symlinked folder can't
+    /// put two names on one inode past it.
+    public static func fileIdentity(_ url: URL) -> String? {
+        var st = stat()
+        guard stat(url.path, &st) == 0 else { return nil }
+        return "\(st.st_dev):\(st.st_ino)"
+    }
+
     @discardableResult
     public static func ensureRoot() throws -> URL {
         try FileManager.default.createDirectory(
@@ -133,4 +192,55 @@ public enum NamedAccess {
     /// The mitigation is detection, not prevention: `NameDNSResponder.start()` logs a failed
     /// bind loudly rather than silently losing named access. There is no UI badge for it yet.
     public static let dnsPort: UInt16 = 49252
+}
+
+/// THE collision check for manifests that point at files the user may have placed anywhere
+/// (§10: one copy): compared by symlink-resolved path (`Paths.comparablePath`) *and*, when the
+/// item exists, by `(st_dev, st_ino)` (`Paths.fileIdentity`), so neither a symlinked folder nor
+/// a hard link can put two entries on one item. `MachineStore.validate` and
+/// `WorkspaceStore.validateDiskPaths` both use it, each keeping only its own messages (`Kind`
+/// carries what each message needs).
+public enum PathCollision {
+    public struct Hit: Equatable, Sendable {
+        public enum Kind: Equatable, Sendable {
+            /// Both resolve to this path.
+            case samePath(String)
+            /// Distinct paths, one file (hard link).
+            case sameFile
+            /// One lies inside the other (only with `nested: true`).
+            case nested
+        }
+        /// The earlier item's name, then the later one's.
+        public let first: String
+        public let second: String
+        public let kind: Kind
+    }
+
+    /// The first pair of items that resolve to the same file, or nil.
+    /// With `nested: true`, an item inside another item also collides (a bundle inside a bundle).
+    public static func first(in items: [(url: URL, name: String)],
+                             nested: Bool = false) -> Hit? {
+        var byPath: [String: String] = [:]
+        var byInode: [String: String] = [:]
+        for item in items {
+            let path = Paths.comparablePath(item.url)
+            if let other = byPath[path] {
+                return Hit(first: other, second: item.name, kind: .samePath(path))
+            }
+            if nested {
+                for (otherPath, other) in byPath
+                where path.hasPrefix(otherPath + "/") || otherPath.hasPrefix(path + "/") {
+                    return Hit(first: other, second: item.name, kind: .nested)
+                }
+            }
+            byPath[path] = item.name
+            if let key = Paths.fileIdentity(URL(fileURLWithPath: path)) {
+                if let other = byInode[key] {
+                    return Hit(first: other, second: item.name, kind: .sameFile)
+                }
+                byInode[key] = item.name
+            }
+        }
+        return nil
+    }
 }

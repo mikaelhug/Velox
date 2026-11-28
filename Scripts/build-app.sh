@@ -18,6 +18,13 @@
 # Signing: ad-hoc by default (fine locally; Gatekeeper warns on a *downloaded* app).
 # Set VELOX_SIGN_IDENTITY="Developer ID Application: …" to sign for distribution; the
 # release workflow notarizes when notarytool credentials are present.
+#
+# Optional: VELOX_PROVISIONING_PROFILE=<path to .provisionprofile> (needs a Developer ID identity;
+# ignored with a note otherwise)
+# embeds that profile and signs the app with velox-provisioned.entitlements, which adds the
+# profile-gated USB passthrough and bridged-networking keys. The team-scoped
+# application-identifier / team-identifier are merged in from the profile itself. Without it
+# the app is signed with velox.entitlements, and those two features stay greyed out.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 set -a; . ./versions.env; set +a
@@ -34,6 +41,18 @@ if [ ! -f "$ROOT_SRC" ]; then
     echo "==> note: guest/build/root.img missing — falling back to $ROOT_SRC (run Scripts/make-guest.sh for a fresh guest)" >&2
 fi
 SIGN_IDENTITY="${VELOX_SIGN_IDENTITY:--}"                   # "-" = ad-hoc
+PROFILE="${VELOX_PROVISIONING_PROFILE:-}"
+if [ -n "$PROFILE" ]; then
+    [ -f "$PROFILE" ] || { echo "error: VELOX_PROVISIONING_PROFILE: $PROFILE not found" >&2; exit 1; }
+    # AMFI refuses to launch an ad-hoc (or non-Developer ID) binary claiming profile-gated
+    # keys, so without a Developer ID identity the profile is ignored and the build is the
+    # plain ad-hoc one: unchanged and launchable.
+    case "$SIGN_IDENTITY" in
+        "Developer ID Application"*) ;;
+        *)  echo "==> note: VELOX_PROVISIONING_PROFILE ignored — needs a Developer ID VELOX_SIGN_IDENTITY" >&2
+            PROFILE="" ;;
+    esac
+fi
 DIST="${DIST:-dist}"
 
 # --- preflight: the guest artifacts must already be built ---------------------
@@ -137,6 +156,8 @@ chmod +x "$APP/Contents/Resources/bin/velox" "$APP/Contents/Resources/bin/docker
          "$APP/Contents/Resources/bin/docker-compose" "$APP/Contents/Resources/bin/docker-buildx" \
          "$APP/Contents/Resources/bin/velox-porthelper"
 
+# Unquoted heredoc: only ${VELOX_VERSION} is meant to expand. Never put backticks or
+# $(...) in it (comments included): the shell runs them and pastes the output in.
 cat > "$APP/Contents/Info.plist" <<EOF
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -150,9 +171,43 @@ cat > "$APP/Contents/Info.plist" <<EOF
     <key>CFBundlePackageType</key><string>APPL</string>
     <key>CFBundleShortVersionString</key><string>${VELOX_VERSION}</string>
     <key>CFBundleVersion</key><string>${VELOX_VERSION}</string>
-    <key>LSMinimumSystemVersion</key><string>15.0</string>
+    <key>LSMinimumSystemVersion</key><string>27.0</string>
     <key>NSHighResolutionCapable</key><true/>
     <key>LSApplicationCategoryType</key><string>public.app-category.developer-tools</string>
+    <!-- VM guests with "Microphone" on read the host's audio input (VZHostAudioInputStreamSource). -->
+    <key>NSMicrophoneUsageDescription</key><string>A virtual machine uses your microphone.</string>
+    <!-- A VM is a .veloxvm package: Finder shows it as one file and opens it in Velox. -->
+    <key>UTExportedTypeDeclarations</key>
+    <array>
+        <dict>
+            <key>UTTypeIdentifier</key><string>dev.velox.veloxvm</string>
+            <key>UTTypeDescription</key><string>Velox Virtual Machine</string>
+            <key>UTTypeConformsTo</key>
+            <array><string>com.apple.package</string><string>public.composite-content</string></array>
+            <key>UTTypeTagSpecification</key>
+            <dict>
+                <key>public.filename-extension</key><array><string>veloxvm</string></array>
+            </dict>
+        </dict>
+    </array>
+    <key>CFBundleDocumentTypes</key>
+    <array>
+        <dict>
+            <key>CFBundleTypeName</key><string>Velox Virtual Machine</string>
+            <key>CFBundleTypeRole</key><string>Editor</string>
+            <key>LSHandlerRank</key><string>Owner</string>
+            <key>LSTypeIsPackage</key><true/>
+            <key>LSItemContentTypes</key><array><string>dev.velox.veloxvm</string></array>
+        </dict>
+    </array>
+    <!-- velox://vm/<id> — what "velox vm open" hands LaunchServices. -->
+    <key>CFBundleURLTypes</key>
+    <array>
+        <dict>
+            <key>CFBundleURLName</key><string>dev.velox.VeloxApp</string>
+            <key>CFBundleURLSchemes</key><array><string>velox</string></array>
+        </dict>
+    </array>
 </dict>
 </plist>
 EOF
@@ -215,7 +270,36 @@ sign "$APP/Contents/Resources/bin/docker-buildx"
 # entitlement — so it's signed plain, like the docker client.
 sign "$APP/Contents/Resources/bin/velox-porthelper"
 sign "$APP/Contents/Resources/bin/velox" "$ENTITLEMENTS"
-sign "$APP" "$ENTITLEMENTS"
+APP_ENTITLEMENTS="$ENTITLEMENTS"
+if [ -n "$PROFILE" ]; then
+    # The app (not the CLI: it runs only the engine) gets the profile-gated keys.
+    cp "$PROFILE" "$APP/Contents/embedded.provisionprofile"
+    SIGN_TMP="$(mktemp -d)"
+    # Holds the decoded profile and the merged entitlements; removed on any exit, error paths too.
+    trap 'rm -rf "$SIGN_TMP"' EXIT
+    PROFILE_PLIST="$SIGN_TMP/profile.plist"
+    APP_ENTITLEMENTS="$SIGN_TMP/velox.entitlements"
+    security cms -D -i "$PROFILE" > "$PROFILE_PLIST"
+    cp Resources/Entitlements/velox-provisioned.entitlements "$APP_ENTITLEMENTS"
+    for key in com.apple.application-identifier com.apple.developer.team-identifier; do
+        value="$(/usr/libexec/PlistBuddy -c "Print :Entitlements:$key" "$PROFILE_PLIST")" || {
+            echo "error: provisioning profile has no $key" >&2; exit 1; }
+        /usr/libexec/PlistBuddy -c "Add :$key string $value" "$APP_ENTITLEMENTS"
+    done
+    # A restricted key the profile does not grant makes AMFI refuse to launch the app, so
+    # claim only what it grants (com.apple.vm.networking is DTS-managed and often missing).
+    # The app reads what it got at runtime and greys out the rest.
+    for key in com.apple.developer.accessory-access.usb com.apple.vm.networking; do
+        granted="$(/usr/libexec/PlistBuddy -c "Print :Entitlements:$key" "$PROFILE_PLIST" 2>/dev/null)" || granted=""
+        if [ -z "$granted" ] || [ "$granted" = "false" ]; then
+            echo "warning: provisioning profile does not grant $key — not claimed" >&2
+            /usr/libexec/PlistBuddy -c "Delete :$key" "$APP_ENTITLEMENTS"
+        fi
+    done
+    rm -f "$PROFILE_PLIST"   # the merged entitlements stay until signing below (EXIT trap)
+    echo "==> provisioned entitlements (profile: $(basename "$PROFILE"))"
+fi
+sign "$APP" "$APP_ENTITLEMENTS"
 
 # Prove the seal is real. `sign` retries a transient failure, so this is what makes that
 # retry safe: if the signature is somehow still bad, the build stops here instead of

@@ -27,7 +27,7 @@ public struct VeloxConfig: Codable, Sendable, Equatable {
     /// Post a macOS notification when a container exits with a non-zero code
     /// (opt-in; rides the existing events stream — nothing polls).
     public var notifyOnCrash: Bool
-    /// Expose KVM inside the guest (VZ nested virtualization — M3+/macOS 15).
+    /// Expose KVM inside the guest (VZ nested virtualization — M3+).
     /// Opt-in, default off: off means the VZ flag is never set and nothing changes.
     public var nestedVirtualization: Bool
     /// Host address published container ports bind on the Mac. Default `"0.0.0.0"` — all
@@ -47,6 +47,15 @@ public struct VeloxConfig: Codable, Sendable, Equatable {
     ///
     /// Deliberately NOT in `bootSignature` — a relocation restarts the engine itself.
     public var dataDirectory: String?
+    /// Settings → Virtual Machines → When quitting: what an ordinary ⌘Q does to running VMs
+    /// (`QuitPlan`). Default keep running, with Velox in the menu bar. Applies live — never in
+    /// `bootSignature` (it has nothing to do with the engine). An unknown value from a newer
+    /// Velox reads as the default (`QuitPlan.Policy` decodes tolerantly).
+    public var machineQuitPolicy: QuitPlan.Policy
+    /// Default folder for new VM bundles, or `nil` for `~/.velox/machines`. Only where the New VM
+    /// sheet starts — each bundle's real location is its row in `machines.json`. Not in
+    /// `bootSignature`.
+    public var machineFolder: String?
 
     public init(cpuCount: Int, memoryGiB: Int, diskGiB: Int, swapGiB: Int, fileShares: [String],
                 launchAtLogin: Bool,
@@ -54,7 +63,9 @@ public struct VeloxConfig: Codable, Sendable, Equatable {
                 dontSuggestContext: Bool = false, checkUpdatesOnStartup: Bool = true,
                 notifyOnCrash: Bool = false, nestedVirtualization: Bool = false,
                 publishHostIP: String = "0.0.0.0",
-                dataDirectory: String? = nil) {
+                dataDirectory: String? = nil,
+                machineQuitPolicy: QuitPlan.Policy = .default,
+                machineFolder: String? = nil) {
         self.cpuCount = cpuCount; self.memoryGiB = memoryGiB; self.diskGiB = diskGiB
         self.swapGiB = swapGiB
         self.fileShares = fileShares; self.launchAtLogin = launchAtLogin
@@ -66,6 +77,8 @@ public struct VeloxConfig: Codable, Sendable, Equatable {
         self.nestedVirtualization = nestedVirtualization
         self.publishHostIP = publishHostIP
         self.dataDirectory = dataDirectory
+        self.machineQuitPolicy = machineQuitPolicy
+        self.machineFolder = machineFolder
     }
 
     public static var `default`: VeloxConfig {
@@ -101,6 +114,11 @@ public struct VeloxConfig: Codable, Sendable, Equatable {
             ?? d.nestedVirtualization
         publishHostIP = try c.decodeIfPresent(String.self, forKey: .publishHostIP) ?? d.publishHostIP
         dataDirectory = try c.decodeIfPresent(String.self, forKey: .dataDirectory) ?? d.dataDirectory
+        // `try?`: a malformed value must not cost the user every other preference.
+        machineQuitPolicy = (try? c.decodeIfPresent(QuitPlan.Policy.self, forKey: .machineQuitPolicy))
+            .flatMap { $0 } ?? d.machineQuitPolicy
+        machineFolder = (try? c.decodeIfPresent(String.self, forKey: .machineFolder))
+            .flatMap { $0 }.flatMap { $0.hasPrefix("/") ? $0 : nil } ?? d.machineFolder
     }
 
     // MARK: - Derived
@@ -142,6 +160,13 @@ public struct VeloxConfig: Codable, Sendable, Equatable {
     public var resourceSaverFloorBytes: UInt64 {
         let quarter = (UInt64(max(1, memoryGiB)) * 1024 * 1024 * 1024) / 4
         return min(max(quarter, 512 * 1024 * 1024), 1024 * 1024 * 1024)
+    }
+
+    /// Where the New VM sheet puts a bundle unless the user picks another folder.
+    /// The one resolver of that folder (Settings, New VM): unset or empty is `~/.velox/machines`.
+    public var machineFolderURL: URL {
+        guard let path = machineFolder, !path.isEmpty else { return Paths.machines }
+        return URL(fileURLWithPath: (path as NSString).expandingTildeInPath, isDirectory: true)
     }
 
     /// Host bind address for published ports, parsed and validated.

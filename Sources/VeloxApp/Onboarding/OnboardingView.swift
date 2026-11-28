@@ -44,7 +44,7 @@ struct OnboardingView: View {
                      subtitle: "Velox needs Apple Virtualization and a guest image.") {
                 VStack(alignment: .leading, spacing: 12) {
                     checkRow("Virtualization supported", ok: VZVirtualMachine.isSupported,
-                             hint: "Requires Apple Silicon and macOS 15+.")
+                             hint: "Requires macOS 27+ on Apple Silicon.")
                     checkRow("Guest image installed", ok: guestInstalled,
                              hint: "The guest image ships with Velox and installs on first launch.")
                     Button(rechecking ? "Checking…" : "Re-check") {

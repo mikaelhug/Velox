@@ -7,9 +7,13 @@ import VeloxCore
 /// shortcuts into the dashboard. Most day-to-day interactions are a glance-and-click
 /// here that never opens the dashboard. The panel's body is evaluated only while it's
 /// open and the stats streams are retained only then — closed, it costs nothing.
+///
+/// Two tabs: Containers (the engine's) and VMs (`MenuBarMachinesTab`). Each retains only
+/// its own measurement, so the hidden tab costs nothing either.
 struct MenuBarContentView: View {
     @Environment(EngineController.self) private var engine
     @Environment(\.openWindow) private var openWindow
+    @AppStorage(MenuBarTab.storageKey) private var tab: MenuBarTab = .containers
 
     private static let maxRows = 7
 
@@ -29,7 +33,16 @@ struct MenuBarContentView: View {
                     .disabled(engine.updateInProgress)
                 }
             }
-            if engine.state.isRunning, let store = engine.resources {
+            Picker("View", selection: $tab) {
+                ForEach(MenuBarTab.allCases, id: \.self) { Text($0.label).tag($0) }
+            }
+            .pickerStyle(.segmented)
+            .labelsHidden()
+            .controlSize(.small)
+            if tab == .machines {
+                Divider()
+                MenuBarMachinesTab()
+            } else if engine.state.isRunning, let store = engine.resources {
                 let running = store.containers.filter(\.isRunning)
                 Divider()
                 if running.isEmpty {
@@ -80,7 +93,8 @@ struct MenuBarContentView: View {
         // the footer row plus a little air. Long names/domains truncate in
         // the rows (230pt text cap) rather than widening the panel.
         .frame(width:270, alignment: .leading)
-        .modifier(RetainStatsIfPresent(stats: engine.state.isRunning ? engine.stats : nil))
+        .modifier(RetainStatsIfPresent(
+            stats: tab == .containers && engine.state.isRunning ? engine.stats : nil))
         // Last, outside RetainStatsIfPresent's branch, so its measurement survives a stats
         // store coming and going. The panel window would otherwise never shrink.
         .fitsMenuBarPanelHeight()
@@ -114,6 +128,8 @@ struct MenuBarContentView: View {
         }
     }
 
+    /// Start / Stop / Resume through the shared `EngineControl` rule, plus the menu's own
+    /// onboarding hand-off to the dashboard.
     @ViewBuilder
     private var engineControl: some View {
         if engine.isEngineOwned {
@@ -121,14 +137,10 @@ struct MenuBarContentView: View {
             ProgressView().controlSize(.small)
         } else if engine.needsOnboarding {
             Button("Finish Setup…") { openDashboard() }.controlSize(.small)
-        } else if engine.state == .napping {
-            Button("Resume") { Task { await engine.wake() } }.controlSize(.small)
-        } else if engine.state.isRunning {
-            Button("Stop") { Task { await engine.stop() } }.controlSize(.small)
-        } else if engine.state.isBusy {
-            ProgressView().controlSize(.small)
+        } else if let control = EngineControl(engine) {
+            Button(control.title) { control.run() }.controlSize(.small)
         } else {
-            Button("Start") { Task { await engine.start() } }.controlSize(.small)
+            ProgressView().controlSize(.small)
         }
     }
 
@@ -142,8 +154,9 @@ struct MenuBarContentView: View {
             .keyboardShortcut(",")
             Spacer()
             // `AppTerminationDelegate` flushes the guest and stops the engine for every
-            // quit route; don't stop it here as well.
-            Button("Quit") { NSApp.terminate(nil) }
+            // quit route; don't stop it here as well. This is the explicit quit: running VMs
+            // are settled per `QuitPlan` instead of Velox staying in the menu bar.
+            Button("Quit Velox") { AppTerminationDelegate.quitExplicitly() }
             .keyboardShortcut("q")
         }
         .controlSize(.small)

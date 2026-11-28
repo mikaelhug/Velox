@@ -122,14 +122,17 @@ struct ContainerUsageCell: View {
 }
 
 extension View {
-    /// Keep `stats` retained — its streams running — while this view is on screen. The
+    /// Keep `target` retained — its work running — while this view is on screen. The
     /// keep-alive task holds until the view disappears (the `.task` is cancelled), then
-    /// releases; the store stops streaming after the last release (with a short grace).
-    func retainingStats(_ stats: StatsStore) -> some View {
+    /// releases; the target stops after the last release (with its `RetainGate` grace).
+    func retaining(_ target: some Retainable) -> some View {
         task {
-            stats.retain()
-            defer { stats.release() }
+            target.retain()
+            defer { target.release() }
             while !Task.isCancelled { try? await Task.sleep(for: .seconds(3600)) }
         }
     }
+
+    /// Keep `stats` retained — its streams running — while this view is on screen.
+    func retainingStats(_ stats: StatsStore) -> some View { retaining(stats) }
 }

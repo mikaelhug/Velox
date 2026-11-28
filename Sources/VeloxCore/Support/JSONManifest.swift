@@ -9,10 +9,18 @@ import Foundation
 /// "so the retry semantics can't drift apart". The durability sequence here is subtle enough
 /// that two copies would eventually disagree about it.
 ///
-/// What stays with each store: its manifest type, its `Paths` constant, its lock, its
-/// validation rules, and what a missing or unreadable file means — those genuinely differ
-/// (a workspace manifest always has at least one entry and fails loud; an absent host list
-/// is normal and empty).
+/// `JSONManifest.File` goes one level up: the **list stores** (`RemoteHostStore`,
+/// `MachineStore`, `MachineNetworkStore`) share one load / mutate / quarantine skeleton —
+/// missing file = empty, unreadable file = the store's own `…Unreadable` error, every
+/// mutation a read-modify-write under the store's `FileLock` with a `.bak`, and a
+/// user-initiated quarantine that re-checks under the lock. Each store supplies only its
+/// paths, its name, its errors and its validation.
+///
+/// What stays with each store: its manifest type, its `Paths` constants, its validation
+/// rules, and what a missing or unreadable file means — those genuinely differ.
+/// `WorkspaceStore` keeps its own load (a workspace manifest always has at least one entry,
+/// migrates the legacy disk, and fails loud with no quarantine: it is the only record of
+/// where a `data.img` lives), using only the encoder/backup/durable-write pieces here.
 enum JSONManifest {
     /// Pretty-printed and key-sorted so a hand-edit produces a small, readable diff, with
     /// ISO-8601 dates so the file stays portable.
@@ -62,4 +70,79 @@ enum JSONManifest {
         }
         Storage.fsyncDirectory(target.deletingLastPathComponent())
     }
+
+    // MARK: - List stores
+
+    /// One list manifest's on-disk identity and failure policy. Built per call from `Paths`
+    /// (computed, so a sandboxed `VELOX_HOME` is honoured).
+    struct File<Manifest: RevisionedManifest> {
+        /// The manifest file.
+        let url: URL
+        /// Its own cross-process lock (never `engine.lock`).
+        let lockURL: URL
+        /// Lower-case noun for lock messages and the log ("remote host list").
+        let what: String
+        /// The store's "exists but can't be parsed" error, given the underlying cause.
+        let unreadable: (String) -> VeloxError
+        /// Thrown by `quarantineCorrupt` when the file reads correctly under the lock.
+        let readsCorrectly: VeloxError
+        /// What a missing file means.
+        let empty: () -> Manifest
+
+        /// The manifest as it is on disk: missing → `empty()`, unreadable → `unreadable`.
+        func load() throws -> Manifest {
+            guard FileManager.default.fileExists(atPath: url.path) else { return empty() }
+            let data: Data
+            do { data = try Data(contentsOf: url) }
+            catch { throw unreadable(error.localizedDescription) }
+            do { return try JSONManifest.decoder.decode(Manifest.self, from: data) }
+            catch { throw unreadable(error.localizedDescription) }
+        }
+
+        /// Apply `body` under the exclusive lock to a copy re-read from disk inside it (so two
+        /// processes can't drop each other's entries), validate, bump `revision`, keep a
+        /// `.bak` of the last good copy, write durably.
+        @discardableResult
+        func mutate(validate: (Manifest) throws -> Void,
+                    _ body: (inout Manifest) throws -> Void) throws -> Manifest {
+            try Paths.ensureRoot()
+            let lock = try FileLock(at: lockURL, what: what)
+            defer { lock.release() }
+            var manifest = try load()
+            try body(&manifest)
+            try validate(manifest)
+            manifest.revision &+= 1
+            JSONManifest.backup(url)
+            try JSONManifest.writeDurably(manifest, to: url)
+            return manifest
+        }
+
+        /// Move an unreadable manifest aside (`<name>.corrupt-<unix time>`), returning where it
+        /// went. **User-initiated only.** A corrupt file fails every `mutate` — including the
+        /// delete that would remove the offending entry — so without this the list is wedged.
+        /// Re-checks under the lock: the corruption verdict was reached earlier, and the user
+        /// may have fixed the file by hand since; a file that reads correctly now is left alone
+        /// (`readsCorrectly`). The bad file is preserved, not deleted, so a hand-repair is still
+        /// possible.
+        @discardableResult
+        func quarantineCorrupt() throws -> URL {
+            try Paths.ensureRoot()
+            let lock = try FileLock(at: lockURL, what: what)
+            defer { lock.release() }
+            if (try? load()) != nil { throw readsCorrectly }
+            let quarantined = url.appendingPathExtension("corrupt-\(Int(Date().timeIntervalSince1970))")
+            let fm = FileManager.default
+            guard fm.fileExists(atPath: url.path) else { return quarantined }
+            try? fm.removeItem(at: quarantined)
+            try fm.moveItem(at: url, to: quarantined)
+            Log.warn("\(what): quarantined an unreadable manifest to \(quarantined.lastPathComponent)")
+            return quarantined
+        }
+    }
+}
+
+/// A list manifest whose every write bumps `revision`, so a caller holding a stale snapshot
+/// can tell. Adopted by the manifests `JSONManifest.File` manages.
+protocol RevisionedManifest: Codable {
+    var revision: Int { get set }
 }

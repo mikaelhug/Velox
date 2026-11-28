@@ -224,58 +224,26 @@ public enum WorkspaceStore {
     /// Public so `velox-selftest` can exercise it directly, like
     /// `NamedAccessRouter.installedRoutes()`.
     public static func validateDiskPaths(_ workspaces: [Workspace]) throws {
-        var byPath: [String: String] = [:]      // standardized path → workspace name
-        var byInode: [String: String] = [:]     // "dev:ino" → workspace name
-
-        for w in workspaces {
-            let url = w.dataDiskURL
-            // The legacy slot belongs to the migrated workspace alone.
-            if Self.comparablePath(url) == Self.comparablePath(Paths.dataDisk),
-               w.id != Workspace.defaultID {
-                throw VeloxError.workspace(
-                    "“\(w.name)” can't live in \(Paths.root.path) — that folder holds the "
-                    + "Default workspace's disk. Pick another folder.")
-            }
-            let path = Self.comparablePath(url)
-            if let other = byPath[path] {
-                throw VeloxError.workspace(
-                    "“\(w.name)” and “\(other)” would share the same disk at \(path).")
-            }
-            byPath[path] = w.name
-
-            var st = stat()
-            if stat(path, &st) == 0 {
-                let key = "\(st.st_dev):\(st.st_ino)"
-                if let other = byInode[key] {
-                    throw VeloxError.workspace(
-                        "“\(w.name)” and “\(other)” point at the same disk file.")
-                }
-                byInode[key] = w.name
-            }
+        // The legacy slot belongs to the migrated workspace alone.
+        let legacy = Paths.comparablePath(Paths.dataDisk)
+        if let w = workspaces.first(where: {
+            $0.id != Workspace.defaultID && Paths.comparablePath($0.dataDiskURL) == legacy
+        }) {
+            throw VeloxError.workspace(
+                "“\(w.name)” can't live in \(Paths.root.path) — that folder holds the "
+                + "Default workspace's disk. Pick another folder.")
         }
-    }
-
-    /// Canonical form of a disk path for collision comparison, with symlinks resolved in
-    /// every component that exists.
-    ///
-    /// Not `resolvingSymlinksInPath()` alone: measured, that resolves NOTHING when the final
-    /// component doesn't exist — and a disk that hasn't been created yet is exactly the case
-    /// this guards, because the `(st_dev, st_ino)` cross-check in `validateDiskPaths` can
-    /// only see files that exist. Two never-booted workspaces reaching one folder through a
-    /// symlink would otherwise pass validation and collide at first boot. So: walk up to the
-    /// deepest ancestor that exists, resolve that, and re-append the rest.
-    static func comparablePath(_ url: URL) -> String {
-        var dir = url.standardizedFileURL.deletingLastPathComponent()
-        var tail = [url.lastPathComponent]
-        while !FileManager.default.fileExists(atPath: dir.path), dir.path != "/" {
-            tail.append(dir.lastPathComponent)
-            dir = dir.deletingLastPathComponent()
+        // The shared duplicate check (§10); only the messages are workspace-specific.
+        guard let hit = PathCollision.first(in: workspaces.map { ($0.dataDiskURL, $0.name) })
+        else { return }
+        switch hit.kind {
+        case .samePath(let path):
+            throw VeloxError.workspace(
+                "“\(hit.second)” and “\(hit.first)” would share the same disk at \(path).")
+        case .sameFile, .nested:
+            throw VeloxError.workspace(
+                "“\(hit.second)” and “\(hit.first)” point at the same disk file.")
         }
-        var resolved = dir.resolvingSymlinksInPath()
-        for component in tail.reversed() {
-            resolved.appendPathComponent(component)
-        }
-        return resolved.standardizedFileURL.path
     }
 
     // MARK: - Operations

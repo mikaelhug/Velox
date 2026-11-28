@@ -1,6 +1,7 @@
 import Foundation
 
-/// Manages the persistent data disk backing `/var/lib/docker` in the guest.
+/// Manages the persistent data disk backing `/var/lib/docker` in the guest — and, through the
+/// same primitives, every Velox VM's disks (one raw-image mechanism, CLAUDE.md §7/§10).
 public enum Storage {
     /// Ensure the data disk at `url` exists and is at least `sizeGiB`.
     ///
@@ -43,12 +44,25 @@ public enum Storage {
         Log.info("created \(sizeGiB) GiB raw data disk (sparse, TRIM-reclaimable): \(url.path)")
     }
 
+    /// Create a blank sparse **raw** disk image of `bytes`, making its folder first. Refuses
+    /// to replace an existing file. The only way any Velox disk is born: raw, never ASIF
+    /// (see `ensureDataDisk`), so `VMConfiguration.durableDiskAttachment` is always safe on it.
+    public static func createBlankDisk(at url: URL, bytes: UInt64) throws {
+        let fm = FileManager.default
+        guard !fm.fileExists(atPath: url.path) else {
+            throw VeloxError.diskMove("A disk already exists at \(url.path).")
+        }
+        try fm.createDirectory(at: url.deletingLastPathComponent(),
+                               withIntermediateDirectories: true)
+        try createRaw(at: url, bytes: bytes)
+    }
+
     /// Create a blank sparse raw image: an empty file truncated to `bytes`. APFS keeps it
-    /// sparse (only written blocks consume space); the guest formats it ext4.
+    /// sparse (only written blocks consume space); the guest formats it.
     private static func createRaw(at url: URL, bytes: UInt64) throws {
         let fm = FileManager.default
         guard fm.createFile(atPath: url.path, contents: nil) else {
-            throw VeloxError.socketSetupFailed("create data disk \(url.lastPathComponent)", errno)
+            throw VeloxError.socketSetupFailed("create disk \(url.lastPathComponent)", errno)
         }
         let handle = try FileHandle(forWritingTo: url)
         defer { try? handle.close() }
@@ -59,19 +73,27 @@ public enum Storage {
     /// expands the ext4 into it on boot). Safe to call on every start: a no-op when the
     /// image is already ≥ `bytes`. Never shrinks — that would truncate the filesystem.
     private static func growDataDisk(at url: URL, toBytes bytes: UInt64) {
-        let current = ((try? FileManager.default.attributesOfItem(atPath: url.path))?[.size] as? UInt64) ?? 0
-        guard bytes > current else { return }
-        guard let handle = try? FileHandle(forWritingTo: url) else {
-            Log.warn("could not open data disk to grow it")
-            return
-        }
-        defer { try? handle.close() }
         do {
-            try handle.truncate(atOffset: bytes)
-            Log.info("grew data disk \(current >> 30) → \(bytes >> 30) GiB")
+            if let from = try growDisk(at: url, toBytes: bytes) {
+                Log.info("grew data disk \(from >> 30) → \(bytes >> 30) GiB")
+            }
         } catch {
             Log.warn("failed to grow data disk: \(error.localizedDescription)")
         }
+    }
+
+    /// Extend the raw image at `url` to `bytes` if it is smaller; the guest grows its
+    /// filesystem into the new space. **Never shrinks** (that would truncate the guest's
+    /// filesystem). Returns the previous size when it grew, nil when it was already large
+    /// enough. The caller must hold whatever lock says no VM has the disk open (§11).
+    @discardableResult
+    public static func growDisk(at url: URL, toBytes bytes: UInt64) throws -> UInt64? {
+        let current = try FileManager.default.attributesOfItem(atPath: url.path)[.size] as? UInt64 ?? 0
+        guard bytes > current else { return nil }
+        let handle = try FileHandle(forWritingTo: url)
+        defer { try? handle.close() }
+        try handle.truncate(atOffset: bytes)
+        return current
     }
 
     /// A legacy ASIF image starts with diskutil's `shdw` sparse-container magic. A raw
@@ -103,18 +125,24 @@ public enum Storage {
     public static func maxDataDiskGiB(at url: URL) -> Int {
         let allocated = (try? url.resourceValues(forKeys: [.totalFileAllocatedSizeKey]))?
             .totalFileAllocatedSize ?? 0
-        // Nearest existing ancestor: a relocated workspace's folder may not exist until its
-        // first boot creates it.
-        var dir = url.deletingLastPathComponent()
-        while !FileManager.default.fileExists(atPath: dir.path), dir.path != "/" {
-            dir = dir.deletingLastPathComponent()
-        }
+        // Measured at the folder: a relocated workspace's folder may not exist until its
+        // first boot creates it (`volumeFreeBytes` walks up to the nearest existing one).
+        let free = volumeFreeBytes(at: url.deletingLastPathComponent())
+        let gib = (Int64(allocated) + free) >> 30
+        return Workspace.clampDiskGiB(Int(clamping: gib))
+    }
+
+    /// Free bytes on the volume holding `url` (or its nearest existing ancestor): the
+    /// "important usage" figure (what macOS would free up for a user-initiated write), else the
+    /// plain available capacity, else 0. THE free-space read (§10) — every disk, checkpoint,
+    /// saved-state and VM-copy size check goes through it, so they all agree.
+    public static func volumeFreeBytes(at url: URL) -> Int64 {
+        let dir = Paths.nearestExisting(url)
         let vals = try? dir.resourceValues(forKeys: [.volumeAvailableCapacityForImportantUsageKey,
                                                      .volumeAvailableCapacityKey])
         let free = vals?.volumeAvailableCapacityForImportantUsage
             ?? vals?.volumeAvailableCapacity.map(Int64.init) ?? 0
-        let gib = (Int64(allocated) + max(0, free)) >> 30
-        return Workspace.clampDiskGiB(Int(clamping: gib))
+        return max(0, free)
     }
 
     // MARK: - Filesystem probes
@@ -171,17 +199,17 @@ public enum Storage {
     /// there — `vinit` formats a positively-blank `/dev/vdb` on first boot and refuses to
     /// touch anything else.
     public static func createWorkspaceDisk(at url: URL, sizeGiB: UInt64) throws {
-        let fm = FileManager.default
-        guard !fm.fileExists(atPath: url.path) else {
+        guard !FileManager.default.fileExists(atPath: url.path) else {
             throw VeloxError.workspace("A data disk already exists at \(url.path).")
         }
-        try fm.createDirectory(at: url.deletingLastPathComponent(),
-                               withIntermediateDirectories: true)
-        try createRaw(at: url, bytes: sizeGiB * 1024 * 1024 * 1024)
+        try createBlankDisk(at: url, bytes: sizeGiB * 1024 * 1024 * 1024)
         Log.info("workspace: created \(sizeGiB) GiB blank data disk at \(url.path)")
     }
 
-    /// Copy a workspace's disk, preferring an APFS clone.
+    /// When `cloneDataDisk` pays for host durability (see its `flush`).
+    public enum CloneFlush: Sendable { case before, after }
+
+    /// Copy a disk image (a workspace's `data.img`, a VM's disk), preferring an APFS clone.
     ///
     /// `clonefile(2)` makes this instant and free: the copy shares every block with the
     /// original until one of them is written, so "fork my current workspace for a new
@@ -193,14 +221,28 @@ public enum Storage {
     /// move uses — rather than growing a second copy path (CLAUDE.md §10). The fallback is
     /// needed more often than `EXDEV` alone suggests: cloning is an APFS feature, so any
     /// non-APFS destination (exFAT, HFS+, SMB) answers `ENOTSUP`.
-    public static func cloneDataDisk(from src: URL, to dst: URL,
+    ///
+    /// `requireClone` refuses that fallback instead (throws), for callers whose copy must be
+    /// free and instant — e.g. a checkpoint, which would otherwise silently cost a full disk.
+    /// Check `volumeSupportsCloning` first to offer the choice up front.
+    ///
+    /// `flush` says when host durability is paid for (S3: `clonefile` itself pushes the
+    /// source's dirty pages, so the clone is *consistent* either way — the flush only adds
+    /// host-power-loss durability). `.before` (default) `F_FULLFSYNC`s the source first.
+    /// `.after` skips it here: the caller must `fullFsync(dst)` itself later — a live
+    /// checkpoint clones while the guest is paused and flushes after the resume, so the
+    /// flush (up to ~1 s under write load) stays out of the pause.
+    ///
+    /// Errors are neutral (`VeloxError.diskMove`, no "workspace" wording): callers add context.
+    public static func cloneDataDisk(from src: URL, to dst: URL, requireClone: Bool = false,
+                                     flush: CloneFlush = .before,
                                      progress: (@Sendable (Double) -> Void)? = nil) throws {
         let fm = FileManager.default
         guard fm.fileExists(atPath: src.path) else {
-            throw VeloxError.workspace("Source data disk not found at \(src.path).")
+            throw VeloxError.diskMove("Source disk not found at \(src.path).")
         }
         guard !fm.fileExists(atPath: dst.path) else {
-            throw VeloxError.workspace("A data disk already exists at \(dst.path).")
+            throw VeloxError.diskMove("A disk already exists at \(dst.path).")
         }
         try fm.createDirectory(at: dst.deletingLastPathComponent(),
                                withIntermediateDirectories: true)
@@ -208,14 +250,11 @@ public enum Storage {
         // Push the source's dirty pages to stable storage first. The engine has stopped, so
         // its data is already durable via the guest flush + `.fsync` attachment; this covers
         // the host-side tail (e.g. a clone taken right after a move copied the file in).
-        if let fh = try? FileHandle(forReadingFrom: src) {
-            _ = fcntl(fh.fileDescriptor, F_FULLFSYNC)
-            try? fh.close()
-        }
+        if flush == .before { fullFsync(src) }
 
         if clonefile(src.path, dst.path, 0) == 0 {
             progress?(1.0)
-            Log.info("workspace: cloned \(src.lastPathComponent) → \(dst.path) "
+            Log.info("storage: cloned \(src.lastPathComponent) → \(dst.path) "
                      + "(APFS copy-on-write, no extra host space)")
             return
         }
@@ -224,12 +263,95 @@ public enum Storage {
         // volume). EXDEV: different filesystem. ENOSYS: no clonefile at all. Anything else
         // is a real failure and must not be papered over with a silent full copy.
         guard err == ENOTSUP || err == EOPNOTSUPP || err == EXDEV || err == ENOSYS else {
-            throw VeloxError.workspace(
-                "Couldn't clone the data disk: \(String(cString: strerror(err))).")
+            throw VeloxError.diskMove("Couldn't clone the disk: \(String(cString: strerror(err))).")
         }
-        Log.info("workspace: destination doesn't support cloning "
+        guard !requireClone else {
+            throw VeloxError.diskMove("This volume can't clone disks instantly.")
+        }
+        Log.info("storage: destination doesn't support cloning "
                  + "(\(String(cString: strerror(err)))) — copying used blocks instead")
         try sparseCopyAcrossVolumes(src: src, dst: dst, progress: progress)
+    }
+
+    /// What `flush` did to one file.
+    public enum FlushOutcome: Equatable, Sendable {
+        case flushed
+        /// No such file (`ENOENT`): nothing to flush — e.g. no aux store on Linux, no NVRAM
+        /// on macOS.
+        case absent
+        /// The file is there but neither `F_FULLFSYNC` nor `fsync(2)` succeeded (or it
+        /// couldn't be opened): its data may still be only in host RAM.
+        case failed
+    }
+
+    /// `F_FULLFSYNC` one file. THE host flush for disk images and saved states —
+    /// `cloneDataDisk`, `publishFile`, Suspend and the checkpoint's post-resume flush all use
+    /// it. A caller that must not publish over an unflushed file treats `.failed` as fatal
+    /// and `.absent` as "nothing to do".
+    ///
+    /// Volumes without `F_FULLFSYNC` (exFAT, SMB, some HFS+: `ENOTSUP`) fall back to plain
+    /// `fsync(2)` — weaker (the drive's write cache may still hold it), but data does leave
+    /// the page cache before the caller publishes or renames.
+    public static func flush(_ url: URL) -> FlushOutcome {
+        let fd = open(url.path, O_RDONLY | O_CLOEXEC)
+        guard fd >= 0 else {
+            if errno == ENOENT { return .absent }
+            Log.warn("storage: couldn't open \(url.lastPathComponent) to flush: \(errnoText())")
+            return .failed
+        }
+        defer { close(fd) }
+        if fcntl(fd, F_FULLFSYNC) == 0 { return .flushed }
+        let fullErr = errno
+        if fsync(fd) == 0 { return .flushed }
+        Log.warn("storage: couldn't flush \(url.lastPathComponent) "
+                 + "(F_FULLFSYNC: \(String(cString: strerror(fullErr))); fsync: \(errnoText()))")
+        return .failed
+    }
+
+    /// `flush` for best-effort callers: whether the file was flushed (`false` for a missing
+    /// file too).
+    @discardableResult
+    public static func fullFsync(_ url: URL) -> Bool {
+        flush(url) == .flushed
+    }
+
+    /// Durably publish `staging` as `dest` in the same directory: `F_FULLFSYNC` the file,
+    /// `rename(2)` it over `dest` (atomic: `dest` is the old file or the whole new one, never a
+    /// torn one), fsync the directory. Needs no clone support, so it works on any volume.
+    ///
+    /// Throws without renaming when `staging` can't be flushed (or is missing): publishing it
+    /// would put data that may still be only in host RAM under `dest`. `staging` is left in
+    /// place for the caller to remove.
+    public static func publishFile(_ staging: URL, as dest: URL) throws {
+        guard flush(staging) == .flushed else {
+            throw VeloxError.diskMove("Couldn't flush \(dest.lastPathComponent).")
+        }
+        guard Darwin.rename(staging.path, dest.path) == 0 else {
+            throw VeloxError.diskMove("Couldn't save \(dest.lastPathComponent): \(errnoText()).")
+        }
+        fsyncDirectory(dest.deletingLastPathComponent())
+    }
+
+    /// Whether the volume holding `url` (or its nearest existing ancestor) supports APFS
+    /// clones (`VOLUME_CAP_INT_CLONE`), i.e. whether `cloneDataDisk` will be instant and free
+    /// there. False on any non-APFS volume, or when the volume can't be queried.
+    public static func volumeSupportsCloning(_ url: URL) -> Bool {
+        let dir = Paths.nearestExisting(url)
+        var attrs = attrlist()
+        attrs.bitmapcount = u_short(ATTR_BIT_MAP_COUNT)
+        attrs.volattr = attrgroup_t(ATTR_VOL_INFO) | attrgroup_t(ATTR_VOL_CAPABILITIES)
+        // u_int32_t length + vol_capabilities_attr_t (capabilities[4] + valid[4]).
+        struct Reply { var length: UInt32 = 0; var caps = vol_capabilities_attr_t() }
+        var reply = Reply()
+        let rc = withUnsafeMutablePointer(to: &reply) { ptr in
+            getattrlist(dir.path, &attrs, ptr, MemoryLayout<Reply>.size, 0)
+        }
+        guard rc == 0 else { return false }
+        let index = Int(VOL_CAPABILITIES_INTERFACES)
+        let flag = UInt32(VOL_CAP_INT_CLONE)
+        let valid = withUnsafeBytes(of: reply.caps.valid) { $0.load(fromByteOffset: index * 4, as: UInt32.self) }
+        let caps = withUnsafeBytes(of: reply.caps.capabilities) { $0.load(fromByteOffset: index * 4, as: UInt32.self) }
+        return valid & flag != 0 && caps & flag != 0
     }
 
     /// Delete a workspace's disk.

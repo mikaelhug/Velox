@@ -12,7 +12,7 @@ import Foundation
 /// (you must wait the threshold), armed when the count hits zero and cancelled the
 /// instant a container starts — not a status poll.
 ///
-/// On macOS 27 the idle action is a **nap** instead of the balloon (`Mode`): the front end
+/// On macOS 27 and later the idle action is a **nap** instead of the balloon (`Mode`): the front end
 /// stops the VM and keeps the Docker socket listening, and the next client boots it again
 /// (`EngineNap.swift`). A nap is stricter about "idle", because it ends everything in the VM.
 public final class ResourceSaver: @unchecked Sendable {
@@ -32,12 +32,22 @@ public final class ResourceSaver: @unchecked Sendable {
     /// ballooned (`nr_balloon_pages` 1,835,008) with the VM process unchanged at 3.7 GB RSS and
     /// 0 reclaimable, across deflate/re-inflate cycles, compaction, minutes of hold and a
     /// simulated memory-pressure notification. On macOS 26.6 the same code took idle RSS
-    /// 734 → 373 MB. So on 27 the saver naps instead — which returns all of it.
-    /// `VELOX_RESOURCE_SAVER_MODE=balloon|nap` overrides, to re-test either on any release.
+    /// 734 → 373 MB. So from 27 on the saver naps instead — which returns all of it. A later
+    /// release is assumed to behave like the one measured, not like 26: falling back to a
+    /// balloon that returns nothing would silently disable the saver.
+    /// `VELOX_RESOURCE_SAVER_MODE=balloon|nap` overrides, to re-test either on any release —
+    /// the only way to get the balloon on 27 or later. Velox requires macOS 27, so the balloon
+    /// is now an env-override diagnostic only; deleting it is an engine change deferred to one
+    /// gated on `docs/bench/run.sh all` (CLAUDE.md §8).
     public static var modeForThisOS: Mode {
-        if let raw = ProcessInfo.processInfo.environment["VELOX_RESOURCE_SAVER_MODE"],
-           let mode = Mode(rawValue: raw) { return mode }
-        return ProcessInfo.processInfo.operatingSystemVersion.majorVersion == 27 ? .nap : .balloon
+        mode(forMajorVersion: ProcessInfo.processInfo.operatingSystemVersion.majorVersion,
+             override: ProcessInfo.processInfo.environment["VELOX_RESOURCE_SAVER_MODE"])
+    }
+
+    /// `modeForThisOS` as a pure function: an override naming a mode wins, else nap from 27 on.
+    public static func mode(forMajorVersion major: Int, override: String?) -> Mode {
+        if let override, let mode = Mode(rawValue: override) { return mode }
+        return major >= 27 ? .nap : .balloon
     }
 
     /// A container dockerd would START when it boots, although it is not running now. A nap

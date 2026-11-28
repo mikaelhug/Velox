@@ -12,7 +12,10 @@ velox_select_toolchain() {
     local want xcode sdk have probe
     want="$(. ./versions.env && echo "$XCODE_MAJOR")"
     if [ -z "${DEVELOPER_DIR:-}" ] && [[ "$(xcode-select -p 2>/dev/null)" != *.app/Contents/Developer ]]; then
-        for xcode in /Applications/Xcode.app /Applications/Xcode-"$want"*.app; do
+        # No shell glob: sourced from zsh with `nomatch`, an unmatched `Xcode-27*.app` aborts the
+        # caller (the usual case once Xcode is installed as plain Xcode.app). `find` lists them.
+        for xcode in /Applications/Xcode.app \
+            $(find /Applications -maxdepth 1 -name "Xcode-${want}*.app" 2>/dev/null | sort); do
             if [ -d "$xcode/Contents/Developer" ]; then
                 export DEVELOPER_DIR="$xcode/Contents/Developer"
                 break

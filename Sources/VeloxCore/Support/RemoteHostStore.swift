@@ -1,7 +1,7 @@
 import Foundation
 
 /// The persisted list of remote Docker hosts (`~/.velox/hosts.json`).
-public struct RemoteHostManifest: Codable, Sendable, Equatable {
+public struct RemoteHostManifest: Codable, Sendable, Equatable, RevisionedManifest {
     public var version: Int
     /// Bumped on every write, so a caller holding a stale snapshot can tell.
     public var revision: Int
@@ -43,18 +43,20 @@ public enum RemoteHostStore {
 
     // MARK: - Load
 
+    /// The shared load/mutate/quarantine skeleton (`JSONManifest.File`, §10).
+    static var file: JSONManifest.File<RemoteHostManifest> {
+        JSONManifest.File(url: Paths.remoteHostManifest, lockURL: Paths.remoteHostLock,
+                          what: "remote host list",
+                          unreadable: VeloxError.remoteHostManifestUnreadable,
+                          readsCorrectly: .remoteHost(
+                              "The host list reads correctly now, so it was left alone. "
+                              + "Close and reopen this dialog to see it."),
+                          empty: { RemoteHostManifest() })
+    }
+
     /// The manifest as it is on disk. A missing file yields an empty manifest; an
     /// unreadable one throws.
-    public static func load() throws -> RemoteHostManifest {
-        guard FileManager.default.fileExists(atPath: Paths.remoteHostManifest.path) else {
-            return RemoteHostManifest()
-        }
-        let data: Data
-        do { data = try Data(contentsOf: Paths.remoteHostManifest) }
-        catch { throw VeloxError.remoteHostManifestUnreadable(error.localizedDescription) }
-        do { return try decoder.decode(RemoteHostManifest.self, from: data) }
-        catch { throw VeloxError.remoteHostManifestUnreadable(error.localizedDescription) }
-    }
+    public static func load() throws -> RemoteHostManifest { try file.load() }
 
     /// Move an unreadable `hosts.json` aside so the list can be used again, returning where
     /// it went. **User-initiated only** — never called automatically.
@@ -68,32 +70,10 @@ public enum RemoteHostStore {
     /// connection settings, all of which the user can retype, whereas a workspace manifest
     /// is the only record of where a `data.img` lives. `WorkspaceStore` keeps its fail-loud
     /// policy for exactly that reason. The bad file is preserved, not deleted, so a
-    /// hand-repair is still possible afterwards.
+    /// hand-repair is still possible afterwards; a file that reads correctly under the lock
+    /// (fixed by hand meanwhile) is left alone.
     @discardableResult
-    public static func quarantineCorruptManifest() throws -> URL {
-        try Paths.ensureRoot()
-        let lock = try FileLock(at: Paths.remoteHostLock, what: "remote host list")
-        defer { lock.release() }
-
-        // Re-read under the lock. The corruption verdict was reached earlier and elsewhere
-        // (the sidebar banner), and the user may well have fixed the file by hand in the
-        // meantime — moving a now-valid list aside and handing them an empty one would be a
-        // worse outcome than the problem.
-        if (try? load()) != nil {
-            throw VeloxError.remoteHost(
-                "The host list reads correctly now, so it was left alone. "
-                + "Close and reopen this dialog to see it.")
-        }
-        let target = Paths.remoteHostManifest
-        let stamp = Int(Date().timeIntervalSince1970)
-        let quarantined = target.appendingPathExtension("corrupt-\(stamp)")
-        let fm = FileManager.default
-        guard fm.fileExists(atPath: target.path) else { return quarantined }
-        try? fm.removeItem(at: quarantined)
-        try fm.moveItem(at: target, to: quarantined)
-        Log.warn("remote hosts: quarantined an unreadable manifest to \(quarantined.lastPathComponent)")
-        return quarantined
-    }
+    public static func quarantineCorruptManifest() throws -> URL { try file.quarantineCorrupt() }
 
     // MARK: - Mutation
 
@@ -104,17 +84,7 @@ public enum RemoteHostStore {
     public static func mutate(
         _ body: (inout RemoteHostManifest) throws -> Void
     ) throws -> RemoteHostManifest {
-        try Paths.ensureRoot()
-        let lock = try FileLock(at: Paths.remoteHostLock, what: "remote host list")
-        defer { lock.release() }
-
-        var manifest = try load()
-        try body(&manifest)
-        try validate(manifest)
-        manifest.revision &+= 1
-        backup()
-        try writeDurably(manifest)
-        return manifest
+        try file.mutate(validate: validate, body)
     }
 
     /// Structural invariants that must hold for any manifest we write.
@@ -184,19 +154,9 @@ public enum RemoteHostStore {
         }
     }
 
-
-    // MARK: - Persistence
-
-
-
-
     // MARK: - Persistence
     //
-    // Shared with `WorkspaceStore` through `JSONManifest` — see the note there.
-
-    private static var decoder: JSONDecoder { JSONManifest.decoder }
-
-    private static func backup() { JSONManifest.backup(Paths.remoteHostManifest) }
+    // Shared with the other manifest stores through `JSONManifest` — see the note there.
 
     /// Public so `velox-selftest` can plant edge-case manifests directly.
     public static func writeDurably(_ manifest: RemoteHostManifest) throws {

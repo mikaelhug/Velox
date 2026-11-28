@@ -13,7 +13,7 @@ import VeloxCore
 /// on Images/Volumes). It's the stats sibling of `DockerResourceStore`.
 @MainActor
 @Observable
-final class StatsStore {
+final class StatsStore: Retainable {
     /// Latest sample per running container — the Containers table reads this by id.
     /// Published as a ~1 Hz **snapshot** (see `recompute`), not per raw sample: Swift
     /// Observation tracks a dictionary at whole-property granularity, so updating it on
@@ -59,41 +59,30 @@ final class StatsStore {
     // Streams run only while a stats view is retained. A short grace on the last
     // release means a Containers↔Overview switch (release-then-retain) doesn't tear
     // down and re-establish every stream.
-    private var retainCount = 0
-    private var stopGrace: Task<Void, Never>?
+    // (`RetainGate` owns the count and the grace; `tracking` mirrors its active state.)
+    @ObservationIgnored private var gate: RetainGate!
     private var tracking = false
     private var streams: [String: Task<Void, Never>] = [:]
 
     init(docker: any DockerClientProtocol, resources: DockerResourceStore) {
         self.docker = docker
         self.resources = resources
+        self.gate = RetainGate(
+            onActive: { [weak self] in
+                guard let self else { return }
+                self.tracking = true; self.trackRunning()
+            },
+            onIdle: { [weak self] in self?.teardown() })
     }
 
     // MARK: - Lifecycle (called by the stats views' keep-alive `.task`)
 
-    func retain() {
-        retainCount += 1
-        stopGrace?.cancel(); stopGrace = nil
-        if !tracking { tracking = true; trackRunning() }
-    }
+    func retain() { gate.retain() }
 
-    func release() {
-        retainCount = max(0, retainCount - 1)
-        guard retainCount == 0 else { return }
-        stopGrace?.cancel()
-        stopGrace = Task { [weak self] in
-            try? await Task.sleep(for: .seconds(1.5))
-            guard let self, !Task.isCancelled, self.retainCount == 0 else { return }
-            self.teardown()
-        }
-    }
+    func release() { gate.release() }
 
     /// Full stop (engine teardown).
-    func stop() {
-        retainCount = 0
-        stopGrace?.cancel(); stopGrace = nil
-        teardown()
-    }
+    func stop() { gate.reset() }
 
     // MARK: - Running set → per-id streams
 

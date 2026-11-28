@@ -13,15 +13,23 @@ public enum VMConfiguration {
     /// Mac's `/var/db/dhcpd_leases` already held a different MAC for every one of them. One MAC
     /// keeps one lease and one guest IP. A missing or unreadable file just mints a new one.
     public static func stableMACAddress(at url: URL = Paths.macAddress) -> VZMACAddress {
-        if let text = try? String(contentsOf: url, encoding: .utf8),
-           let mac = VZMACAddress(string: text.trimmingCharacters(in: .whitespacesAndNewlines)),
-           mac.isLocallyAdministeredAddress, mac.isUnicastAddress {
+        if let text = try? String(contentsOf: url, encoding: .utf8), let mac = validMAC(text) {
             return mac
         }
         let mac = VZMACAddress.randomLocallyAdministered()
         do { try (mac.string + "\n").write(to: url, atomically: true, encoding: .utf8) }
         catch { Log.warn("could not save the guest MAC address (\(error.localizedDescription)) — "
                          + "the next boot will lease a new IP") }
+        return mac
+    }
+
+    /// `text` as a MAC every Velox VM may use: parseable, locally administered and unicast.
+    /// The one check behind the engine's `mac-address` file and a user VM's stored MAC, so a
+    /// hand-edited value that VZ would reject (or that could collide with real hardware) is
+    /// never attached.
+    public static func validMAC(_ text: String) -> VZMACAddress? {
+        guard let mac = VZMACAddress(string: text.trimmingCharacters(in: .whitespacesAndNewlines)),
+              mac.isLocallyAdministeredAddress, mac.isUnicastAddress else { return nil }
         return mac
     }
 
@@ -80,7 +88,7 @@ public enum VMConfiguration {
     /// `extraShares` lists additional host directories to expose to the guest
     /// over VirtioFS (the File Sharing setting). The host `/Users` share is
     /// always present so `docker run -v /Users/…` keeps working.
-    /// Whether this Mac can give the guest nested virtualization (M3+ on macOS 15+).
+    /// Whether this Mac can give the guest nested virtualization (M3+).
     /// Drives the Settings toggle's availability.
     public static var nestedVirtualizationSupported: Bool {
         VZGenericPlatformConfiguration.isNestedVirtualizationSupported
@@ -94,7 +102,35 @@ public enum VMConfiguration {
                              nestedVirtualization: Bool = false)
         throws -> VZVirtualMachineConfiguration
     {
+        let config = try assemble(image: image, dataDisk: dataDisk, resources: resources,
+                                  extraShares: extraShares, consoleOutput: consoleOutput,
+                                  nestedVirtualization: nestedVirtualization)
+        do {
+            try config.validate()
+        } catch {
+            throw VeloxError.configurationInvalid(error.localizedDescription)
+        }
+        return config
+    }
+
+    /// `config.label` of the engine VM (pinned by the selftest).
+    public static let engineDisplayLabel = "Docker Engine"
+
+    /// The engine's configuration exactly as `build` attaches it, before `validate()`.
+    /// Split out only so the selftest can pin the devices in an unsigned binary: `validate()`
+    /// demands the virtualization entitlement, which CI's `swift run velox-selftest` lacks.
+    package static func assemble(image: GuestImage,
+                                 dataDisk: URL?,
+                                 resources: Resources,
+                                 extraShares: [URL],
+                                 consoleOutput: FileHandle?,
+                                 nestedVirtualization: Bool)
+        throws -> VZVirtualMachineConfiguration
+    {
         let config = VZVirtualMachineConfiguration()
+        // The VZ XPC process's name in Activity Monitor — the only label visible from outside
+        // the app (S4). User VMs get theirs from `MachineConfigurationBuilder.label(for:)`.
+        config.label = Self.engineDisplayLabel
 
         config.cpuCount = clampCPUCount(resources.cpuCount)
         config.memorySize = clampMemory(resources.memoryBytes)
@@ -191,26 +227,11 @@ public enum VMConfiguration {
         // runc / containerd-shim are demand-paged from here and re-read on every single
         // container spawn, so keeping their hot pages in host RAM avoids re-reading (and
         // re-decompressing) the image each time. `.none` sync — there are no writes.
-        let rootAttachment = try VZDiskImageStorageDeviceAttachment(
-            url: image.rootDiskURL, readOnly: true,
-            cachingMode: .cached, synchronizationMode: .none)
+        let rootAttachment = try readOnlyImageAttachment(url: image.rootDiskURL)
         storage.append(VZVirtioBlockDeviceConfiguration(attachment: rootAttachment))
         if let dataDisk, FileManager.default.fileExists(atPath: dataDisk.path) {
-            // /var/lib/docker is the hot path for `docker run` and any container I/O. The
-            // data disk is a **raw** image (Storage.swift) attached `.cached` + `.fsync`:
-            // each guest journal-commit FLUSH becomes a host fsync, so the ext4 is durable
-            // across a clean stop AND a crash (journal recovery) — never lost. On a raw
-            // image that fsync is just an fdatasync of the dirty data page (~0.3 ms), so
-            // this is both fully durable and FASTER than Docker Desktop's durable commit
-            // (measured: 0.31 ms vs DD 0.47 ms; 3,216 vs 2,086 durable IOPS; pgbench TPS
-            // on par). The earlier sparse ASIF disk made the same fsync ~15× slower
-            // (4.6 ms) by also committing its copy-on-write allocation map on every
-            // commit — and `.none` on ASIF lost the whole disk on every restart. Switching
-            // to raw removed both problems. The guest mounts WITH barriers (main.rs) so
-            // journal commits emit the FLUSHes this mode makes durable.
-            let attachment = try VZDiskImageStorageDeviceAttachment(
-                url: dataDisk, readOnly: false,
-                cachingMode: .cached, synchronizationMode: .fsync)
+            // /var/lib/docker: raw image, `.cached` + `.fsync` — see `durableDiskAttachment`.
+            let attachment = try durableDiskAttachment(url: dataDisk)
             storage.append(VZVirtioBlockDeviceConfiguration(attachment: attachment))
         }
         config.storageDevices = storage
@@ -245,6 +266,58 @@ public enum VMConfiguration {
 
         // Rosetta: expose the x86-64 translation runtime as a VirtioFS share so
         // the guest can run linux/amd64 images (binfmt registered in-guest).
+        if let rosetta = rosettaShareDevice() { sharingDevices.append(rosetta) }
+
+        config.directorySharingDevices = sharingDevices
+        return config
+    }
+
+    // MARK: - Shared device helpers
+    //
+    // The engine and every user VM build their devices from these — one home per rule
+    // (CLAUDE.md §10), so a user VM's disk can never be attached in a mode the engine has
+    // already learned loses data.
+
+    /// A read-write disk image attached the one durable way (CLAUDE.md §7): a **raw** image,
+    /// `.cached` + `.fsync`. Each guest FLUSH becomes a host fsync, so the filesystem inside
+    /// survives a clean stop AND a crash (journal recovery). On a raw image that fsync is an
+    /// fdatasync of the dirty page (~0.3 ms) — measured faster than Docker Desktop's durable
+    /// commit (0.31 vs 0.47 ms; 3,216 vs 2,086 durable IOPS; pgbench TPS on par).
+    ///
+    /// **Never `.none`, never ASIF.** The earlier sparse ASIF disk made the same fsync ~15×
+    /// slower (4.6 ms) by also committing its copy-on-write allocation map, and `.none` on
+    /// ASIF never committed that map at all — the guest read zeros and reformatted the disk
+    /// on every restart. The guest must mount with barriers on so its commits emit the
+    /// FLUSHes this mode makes durable (the engine's vinit does).
+    public static func durableDiskAttachment(url: URL) throws -> VZDiskImageStorageDeviceAttachment {
+        try VZDiskImageStorageDeviceAttachment(url: url, readOnly: false,
+                                               cachingMode: .cached, synchronizationMode: .fsync)
+    }
+
+    /// A read-only image (the engine's erofs root, an installer ISO) kept in the host page
+    /// cache: hot pages are re-read on every container spawn / installer step, so caching
+    /// them avoids re-reading (and re-decompressing) the image. `.none` sync — there are no
+    /// writes to make durable.
+    public static func readOnlyImageAttachment(url: URL) throws -> VZDiskImageStorageDeviceAttachment {
+        try VZDiskImageStorageDeviceAttachment(url: url, readOnly: true,
+                                               cachingMode: .cached, synchronizationMode: .none)
+    }
+
+    /// `requested` vCPUs, clamped to what Virtualization.framework allows on this Mac.
+    public static func clampCPUCount(_ requested: Int) -> Int {
+        min(max(requested, VZVirtualMachineConfiguration.minimumAllowedCPUCount),
+            VZVirtualMachineConfiguration.maximumAllowedCPUCount)
+    }
+
+    /// `requested` bytes of guest RAM, clamped to what Virtualization.framework allows.
+    public static func clampMemory(_ requested: UInt64) -> UInt64 {
+        min(max(requested, VZVirtualMachineConfiguration.minimumAllowedMemorySize),
+            VZVirtualMachineConfiguration.maximumAllowedMemorySize)
+    }
+
+    /// The Rosetta x86-64 runtime as a VirtioFS device for a Linux guest, or nil where this
+    /// Mac can't offer it (not installed — logged with the fix — or not supported).
+    public static func rosettaShareDevice(tag: String = "rosetta") -> VZVirtioFileSystemDeviceConfiguration? {
         switch VZLinuxRosettaDirectoryShare.availability {
         case .installed:
             do {
@@ -262,38 +335,21 @@ public enum VMConfiguration {
                 // inert: identical timings to no option. Reaching every container would need a
                 // per-netns relay that loses the race with the container's first exec, or an
                 // OCI-runtime wrapper injecting a bind mount — not worth a new component.
-                let fsRosetta = VZVirtioFileSystemDeviceConfiguration(tag: "rosetta")
-                fsRosetta.share = rosetta
-                sharingDevices.append(fsRosetta)
+                let device = VZVirtioFileSystemDeviceConfiguration(tag: tag)
+                device.share = rosetta
+                return device
             } catch {
                 Log.warn("Rosetta share unavailable: \(error.localizedDescription)")
+                return nil
             }
         case .notInstalled:
             Log.info("Rosetta not installed — x86 emulation off (run: softwareupdate --install-rosetta)")
+            return nil
         case .notSupported:
-            break
+            return nil
         @unknown default:
-            break
+            return nil
         }
-
-        config.directorySharingDevices = sharingDevices
-
-        do {
-            try config.validate()
-        } catch {
-            throw VeloxError.configurationInvalid(error.localizedDescription)
-        }
-        return config
-    }
-
-    private static func clampCPUCount(_ requested: Int) -> Int {
-        min(max(requested, VZVirtualMachineConfiguration.minimumAllowedCPUCount),
-            VZVirtualMachineConfiguration.maximumAllowedCPUCount)
-    }
-
-    private static func clampMemory(_ requested: UInt64) -> UInt64 {
-        min(max(requested, VZVirtualMachineConfiguration.minimumAllowedMemorySize),
-            VZVirtualMachineConfiguration.maximumAllowedMemorySize)
     }
 
     /// Resolve the user's extra file shares into (tag, path) pairs, filtering out

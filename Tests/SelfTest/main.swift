@@ -1,6 +1,7 @@
 import CryptoKit
 import Foundation
 import VeloxCore
+import Virtualization
 
 // A tiny, dependency-free test runner for VeloxCore's pure logic. XCTest isn't
 // available under Command Line Tools (this repo's toolchain), so we assert by
@@ -2602,6 +2603,442 @@ section("Engine nap")
     s4.stop()
 }
 await engineNapTests()
+
+// MARK: Virtual Machines (Phase 1 core units)
+
+runCoreHelpersTests()
+runMachineModelTests()
+await runVMManagerTests()
+runHostObservationTests()
+runMachineBuilderTests()
+// A restore refuses a spec whose share folder is gone up front, before any device is built,
+// instead of building a config one VirtioFS device short (VZ error 12, state lost); a boot of
+// the same spec drops the share and goes on.
+do {
+    section("MachineConfigurationBuilder — restore with a missing share")
+    var spec = MachineSpec.defaults(for: .linux, name: "Restore VM", hostCPUs: 8, hostMemory: 16 << 30)
+    spec.rosetta = false
+    let gone = FileManager.default.temporaryDirectory
+        .appendingPathComponent("velox-gone-share-\(getpid())").path
+    try? FileManager.default.removeItem(atPath: gone)
+    spec.shares = [.init(path: gone)]
+    let bundle = MachineBundle(url: FileManager.default.temporaryDirectory
+        .appendingPathComponent("velox-no-bundle-\(getpid()).veloxvm"))
+    do {
+        _ = try MachineConfigurationBuilder.build(spec: spec, bundle: bundle, purpose: .restore)
+        check(false, "restore with a missing share folder must throw")
+    } catch let VeloxError.machine(message) {
+        equal(message, "Reconnect shared folder to resume.", "restore: missing share refused up front")
+    } catch {
+        check(false, "restore: missing share threw the wrong error: \(error)")
+    }
+}
+runSnapshotTests()
+runMachineOperationsTests()
+runMachineNetworksTests()
+// Reservations and NICs share one MAC rule (VMConfiguration.validMAC).
+equal(MachineNetwork.canonicalMAC("00:1B:63:84:45:E6"), nil,
+      "reservation MAC: globally administered rejected")
+equal(MachineNetwork.canonicalMAC("03:ab:cd:00:00:01"), nil, "reservation MAC: multicast rejected")
+equal(MachineNetwork.canonicalMAC(" 02:AB:cd:00:00:0F "), "02:ab:cd:00:00:0f",
+      "reservation MAC: local unicast canonicalized")
+runEntitlementsTests()
+runP4HDRTests()
+runControllerLifecycleTests()
+await runRetainGateTests()
+runP2SessionCheckpointsTests()
+runMachineSettingsTests()
+runDeepLinkTests()
+runFDIOTests()
+
+// MARK: macOS install-completed marker (Install vs Start survives a relaunch)
+
+section("macOS install-completed marker")
+do {
+    let fm = FileManager.default
+    let dir = fm.temporaryDirectory.appendingPathComponent("velox-installmark-\(UUID().uuidString)",
+                                                           isDirectory: true)
+    defer { try? fm.removeItem(at: dir) }
+    try? fm.createDirectory(at: dir, withIntermediateDirectories: true)
+    let bundle = MachineBundle(url: dir.appendingPathComponent("Mac.veloxvm", isDirectory: true))
+    try? fm.createDirectory(at: bundle.url, withIntermediateDirectories: true)
+    let fresh = MachineSpec.defaults(for: .macOS, hostCPUs: 8, hostMemory: 16 << 30)
+    try? bundle.saveSpec(fresh)
+    check(fresh.installCompletedAt == nil && !fresh.isInstalled, "new macOS VM: not installed")
+    check(MachineSpec.defaults(for: .linux, hostCPUs: 8, hostMemory: 16 << 30).isInstalled,
+          "Linux VM: always installed (its ISO is the installer)")
+    // Install finished, first boot failed: only the marker is on disk.
+    _ = try? bundle.updateSpec { $0.notes = "kept" }
+    let marked = try? MacInstaller.markInstallCompleted(bundle: bundle)
+    check(marked?.installCompletedAt != nil, "marker returned in the written spec")
+    // "Relaunch": a fresh read of config.json.
+    let reread = try? bundle.loadSpec()
+    check(reread?.installCompletedAt != nil && reread?.firstBootedAt == nil,
+          "marker persisted; never booted")
+    check(reread?.isInstalled == true, "installed after relaunch despite the failed first boot")
+    equal(reread?.notes, "kept", "marker write is field-wise (updateSpec)")
+    let caps = MachineCapabilities(state: .stopped, installed: reread?.isInstalled ?? false)
+    check(!caps.needsInstall, "capabilities: Start, not Install, after relaunch")
+    check(!MachineCapabilities(state: .stopped, installed: fresh.isInstalled).start.isAllowed,
+          "never-installed: Start blocked")
+    check(MachineCapabilities(state: .stopped, installed: fresh.isInstalled).needsInstall,
+          "never-installed: Install offered")
+    // Back-compat: a config.json written before the field decodes it as nil.
+    if let data = try? JSONEncoder().encode(fresh),
+       var obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
+        obj.removeValue(forKey: "installCompletedAt")
+        if let old = try? JSONSerialization.data(withJSONObject: obj),
+           let decoded = try? JSONDecoder().decode(MachineSpec.self, from: old) {
+            check(decoded.installCompletedAt == nil, "old config.json: no marker (decodeIfPresent)")
+        } else { check(false, "old config.json decodes") }
+    }
+    // A booted VM is installed without the marker (pre-marker bundles).
+    var booted = fresh; booted.firstBootedAt = Date()
+    check(booted.isInstalled, "booted macOS VM: installed without a marker")
+    // Duplicate carries the installed OS.
+    check(reread?.duplicated(name: "Copy").installCompletedAt != nil, "duplicate keeps the marker")
+}
+
+// MARK: IPSW cache eviction (MacInstaller owns Paths.ipswCache)
+
+section("MacInstaller IPSW cache")
+do {
+    let fm = FileManager.default
+    let dir = fm.temporaryDirectory.appendingPathComponent("velox-ipsw-\(UUID().uuidString)", isDirectory: true)
+    MacInstaller.prepareCacheDirectory(dir)
+    check((try? dir.resourceValues(forKeys: [.isExcludedFromBackupKey]))?.isExcludedFromBackup == true,
+          "cache folder excluded from backups")
+    func put(_ name: String, _ bytes: Int = 4096) {
+        fm.createFile(atPath: dir.appendingPathComponent(name).path, contents: Data(count: bytes))
+    }
+    func has(_ name: String) -> Bool { fm.fileExists(atPath: dir.appendingPathComponent(name).path) }
+    equal(MacInstaller.cacheOwner(of: dir.appendingPathComponent("A.ipsw.partial.validator"))?.lastPathComponent,
+          "A.ipsw", "validator belongs to its image")
+    equal(MacInstaller.cacheOwner(of: dir.appendingPathComponent("A.ipsw.lock")), nil, "lock files aren't cache entries")
+    put("keep.ipsw"); put("old.ipsw"); put("stale.ipsw.partial"); put("stale.ipsw.partial.validator", 8)
+    put("busy.ipsw.partial"); put("notes.txt")
+    check(MacInstaller.cacheBytes(in: dir) >= 4 * 4096, "size counts images and partials")
+    // A download in flight holds busy.ipsw's lock: eviction must leave it alone.
+    let busy = Downloader.tryLock(for: dir.appendingPathComponent("busy.ipsw"))
+    check(busy != nil, "test holds the busy entry's download lock")
+    let freed = MacInstaller.evictCache(in: dir, keeping: dir.appendingPathComponent("keep.ipsw"))
+    check(freed > 0, "eviction reports bytes freed")
+    check(has("keep.ipsw"), "eviction keeps the image just verified")
+    check(!has("old.ipsw"), "eviction removes an older image")
+    check(!has("stale.ipsw.partial") && !has("stale.ipsw.partial.validator"), "…and a stale partial + validator")
+    check(has("busy.ipsw.partial"), "…but not a partial whose download lock is held")
+    check(has("notes.txt"), "…nor a file that isn't a cache entry")
+    busy?.release()
+    MacInstaller.evictCache(in: dir, keeping: nil)
+    check(!has("keep.ipsw") && !has("busy.ipsw.partial"), "clear (keeping nil) removes every unlocked entry")
+    equal(MacInstaller.cacheBytes(in: dir), 0, "cleared cache is empty")
+    try? fm.removeItem(at: dir)
+}
+
+// MARK: Saved-state discard fails closed
+
+section("MachineSnapshots.resumePlan (discard fails closed)")
+do {
+    let fm = FileManager.default
+    let base = fm.temporaryDirectory.appendingPathComponent("velox-discard-\(UUID().uuidString)")
+    var spec = MachineSpec.defaults(for: .linux, name: "Discard VM", hostCPUs: 8, hostMemory: 16 << 30)
+    spec.disks = [MachineSpec.DiskSpec(sizeBytes: MachineSpec.minimumDiskBytes(for: .linux))]
+    if let bundle = try? MachineBundle.create(in: base, spec: spec) {
+        try? Data("RAM".utf8).write(to: bundle.savedStateStagingURL)
+        try? MachineSnapshots.commitSavedState(bundle, spec: spec)
+        spec.audioOutput.toggle()   // hardware change: the state no longer fits
+        // An unwritable bundle directory: the unlink fails.
+        _ = chmod(bundle.url.path, 0o555)
+        let plan = MachineSnapshots.resumePlan(bundle, spec: spec)
+        _ = chmod(bundle.url.path, 0o755)
+        if case .discardFailed = plan {
+            check(true, "a mismatch whose discard fails is .discardFailed, never .discarded")
+        } else {
+            check(false, "a mismatch whose discard fails is .discardFailed (got \(plan))")
+        }
+        check(bundle.hasSavedState, "…and the state it couldn't remove is reported, not hidden")
+        equal(MachineSnapshots.resumePlan(bundle, spec: spec), .discarded,
+              "writable again: the mismatch is discarded")
+    } else {
+        check(false, "discard bundle created")
+    }
+    try? fm.removeItem(at: base)
+}
+
+// MARK: Saved-state fingerprint after a live ISO eject
+
+section("MachineSnapshots.ejectingInstallMedia (Suspend after Eject)")
+do {
+    let fm = FileManager.default
+    let base = fm.temporaryDirectory.appendingPathComponent("velox-eject-\(UUID().uuidString)")
+    var booted = MachineSpec.defaults(for: .linux, name: "Eject VM", hostCPUs: 8, hostMemory: 16 << 30)
+    booted.disks = [MachineSpec.DiskSpec(sizeBytes: MachineSpec.minimumDiskBytes(for: .linux))]
+    booted.installMedia = MachineSpec.InstallMedia(path: "/tmp/installer.iso", kind: .iso)
+    if let bundle = try? MachineBundle.create(in: base, spec: booted) {
+        // The live Eject: the disk spec and the boot's spec both lose the ISO.
+        let onDisk = MachineSnapshots.ejectingInstallMedia(booted, path: "/tmp/installer.iso")
+        equal(onDisk.installMedia?.attached, false, "eject marks the ISO detached")
+        check(MachineSnapshots.ejectingInstallMedia(booted, path: "/other.iso") == booted,
+              "a different medium leaves the spec unchanged")
+        try? bundle.saveSpec(onDisk)
+        let current = (try? bundle.loadSpec()) ?? onDisk
+        try? Data("RAM".utf8).write(to: bundle.savedStateStagingURL)
+        try? MachineSnapshots.commitSavedState(bundle, spec: onDisk)
+        equal(MachineSnapshots.resumePlan(bundle, spec: current), .restore(bundle.savedStateURL),
+              "state fingerprinted from the post-eject boot spec restores")
+        // Regression: fingerprinting the pre-eject boot spec mismatches the disk.
+        try? Data("RAM".utf8).write(to: bundle.savedStateStagingURL)
+        try? MachineSnapshots.commitSavedState(bundle, spec: booted)
+        equal(MachineSnapshots.resumePlan(bundle, spec: current), .discarded,
+              "…the pre-eject spec's fingerprint would be discarded as stale")
+    } else {
+        check(false, "eject bundle created")
+    }
+    try? fm.removeItem(at: base)
+}
+
+// MARK: Storage.flush (absent vs failed)
+
+section("Storage.flush")
+do {
+    let fm = FileManager.default
+    let dir = fm.temporaryDirectory.appendingPathComponent("velox-flush-\(UUID().uuidString)")
+    try? fm.createDirectory(at: dir, withIntermediateDirectories: true)
+    let file = dir.appendingPathComponent("disk.img")
+    fm.createFile(atPath: file.path, contents: Data(count: 4096))
+    equal(Storage.flush(file), .flushed, "an existing file flushes")
+    equal(Storage.flush(dir.appendingPathComponent("nvram")), .absent,
+          "a missing file is absent, not a failure")
+    check(!Storage.fullFsync(dir.appendingPathComponent("nvram")), "fullFsync stays false for it")
+    // publishFile refuses to rename what it couldn't flush.
+    let dest = dir.appendingPathComponent("Suspended.vzvmsave")
+    check((try? Storage.publishFile(dir.appendingPathComponent("missing"), as: dest)) == nil,
+          "publishFile throws when the staging file can't be flushed")
+    check(!fm.fileExists(atPath: dest.path), "…and publishes nothing")
+    // An existing dest is left untouched when the staging file is missing.
+    fm.createFile(atPath: dest.path, contents: Data("old".utf8))
+    check((try? Storage.publishFile(dir.appendingPathComponent("missing"), as: dest)) == nil,
+          "publishFile throws for a missing staging file over an existing dest")
+    check(fm.contents(atPath: dest.path) == Data("old".utf8), "…and leaves dest untouched")
+    try? fm.removeItem(at: dest)
+    try? Storage.publishFile(file, as: dest)
+    check(fm.fileExists(atPath: dest.path) && !fm.fileExists(atPath: file.path),
+          "a flushed staging file is published")
+    try? fm.removeItem(at: dir)
+}
+
+// MARK: Checkpoint commit + revert keep the install marker
+
+section("MachineSnapshots revert (install marker)")
+do {
+    let fm = FileManager.default
+    let base = fm.temporaryDirectory.appendingPathComponent("velox-revert-\(UUID().uuidString)")
+    var spec = MachineSpec.defaults(for: .linux, name: "Revert VM", hostCPUs: 8, hostMemory: 16 << 30)
+    spec.disks = [MachineSpec.DiskSpec(sizeBytes: MachineSpec.minimumDiskBytes(for: .linux))]
+    if let bundle = try? MachineBundle.create(in: base, spec: spec),
+       MachineSnapshots.canCheckpoint(bundle) {
+        var cpID: String?
+        if let lock = try? bundle.acquireRunLock(name: spec.name) {
+            if let pending = try? MachineSnapshots.prepare(in: bundle, kind: .poweredOff, holding: lock) {
+                do {
+                    try pending.captureDisks()
+                    cpID = try pending.commit().id
+                } catch {
+                    pending.abandon()
+                    check(false, "poweredOff checkpoint commits (no aux/NVRAM: \(error))")
+                }
+            }
+            lock.release()
+        }
+        check(cpID != nil, "a Linux checkpoint without aux storage / NVRAM commits")
+        let stamp = Date(timeIntervalSince1970: 1_800_000_000)
+        _ = try? bundle.updateSpec { $0.installCompletedAt = stamp }
+        if let cpID, let outcome = try? MachineSnapshots.revert(in: bundle, to: cpID) {
+            equal(outcome.spec.installCompletedAt, stamp,
+                  "revert keeps an install marker set after the checkpoint")
+            equal((try? bundle.loadSpec())?.installCompletedAt, stamp, "…on disk too")
+        } else {
+            check(false, "revert to the checkpoint succeeds")
+        }
+    } else {
+        print("  (skipped: temp volume can't clone)")
+    }
+    try? fm.removeItem(at: base)
+}
+
+// MARK: MachineListReloads / MachineListing.comparablePath
+
+section("MachineListReloads")
+do {
+    var r = MachineListReloads()
+    check(r.nextRead() == nil, "nothing requested: no read owed")
+    let t1 = r.request()
+    let read1 = r.nextRead()
+    equal(read1, t1, "a request is owed a read")
+    // A second request lands while read1 is in flight (e.g. right after a create).
+    let t2 = r.request()
+    r.finished(read1 ?? 0)
+    check(r.satisfied(t1), "the in-flight read serves the request it started after")
+    check(!r.satisfied(t2), "…but not one made while it ran (the stale-coalescing bug)")
+    let read2 = r.nextRead()
+    equal(read2, t2, "one more read is owed")
+    let t3 = r.request()   // coalesces into the next read with t2's leftovers
+    r.finished(read2 ?? 0)
+    check(r.satisfied(t2) && !r.satisfied(t3), "read2 serves t2 only")
+    let read3 = r.nextRead()
+    equal(read3, t3, "t3 gets its own read")
+    r.finished(read3 ?? 0)
+    check(r.satisfied(t3) && r.nextRead() == nil, "every request served, loader idles")
+}
+
+section("MachineListing.comparablePath")
+do {
+    let fm = FileManager.default
+    let base = fm.temporaryDirectory.appendingPathComponent("velox-listing-\(UUID().uuidString)")
+    let real = base.appendingPathComponent("real", isDirectory: true)
+    let link = base.appendingPathComponent("link")
+    try? fm.createDirectory(at: real, withIntermediateDirectories: true)
+    try? fm.createSymbolicLink(at: link, withDestinationURL: real)
+    let viaLink = link.appendingPathComponent("Gone.veloxvm").path
+    let manifest = MachineManifest(machines: [MachineEntry(id: "abc123", path: viaLink)])
+    let rows = MachineStore.listings(manifest)
+    equal(rows.first?.status, .notFound, "a missing bundle still lists")
+    equal(rows.first?.comparablePath,
+          Paths.comparablePath(real.appendingPathComponent("Gone.veloxvm", isDirectory: true)),
+          "the row's comparable path resolves the symlinked parent, once, at load")
+    try? fm.removeItem(at: base)
+}
+
+section("MachineCapabilities.install")
+do {
+    // A macOS VM whose install failed or was cancelled: Install, never Start.
+    let fresh = MachineCapabilities(state: .stopped, installed: false)
+    check(fresh.needsInstall, "not installed + off ⇒ needs install")
+    check(fresh.install.isAllowed, "install allowed when not installed and off")
+    equal(fresh.start.reason, "Not installed.", "start refused with nothing to boot")
+    // The installer owns the VM: no second install, nothing offered in its place.
+    let running = MachineCapabilities(state: .installing, installed: false)
+    check(!running.needsInstall, "installing ⇒ no install offer")
+    equal(running.install.reason, "Busy.", "install refused while installing")
+    // Installed (every Linux VM; a macOS VM once booted or installed this run).
+    let done = MachineCapabilities(state: .stopped)
+    check(!done.needsInstall && !done.install.isAllowed, "installed ⇒ no install")
+    check(done.start.isAllowed, "installed ⇒ start allowed")
+    check(!MachineCapabilities(state: .stopped, bundleExists: false, installed: false).needsInstall,
+          "a missing bundle offers no install")
+    check(!MachineCapabilities(state: .stopped, lockedElsewhere: true, installed: false).install.isAllowed,
+          "a bundle another app holds can't be installed into")
+}
+
+// MARK: VM quit/restore safety (source-pinned)
+
+// The app target isn't linked into the selftest, so these pin the shape of three §14 rules in
+// the source: each regressed once into a silent power cut or a lost suspended session.
+section("VM quit & restore safety")
+do {
+    let state = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
+        .appendingPathComponent("../../Sources/VeloxApp/State").standardizedFileURL
+    func source(_ name: String) -> String {
+        (try? String(contentsOf: state.appendingPathComponent(name), encoding: .utf8)) ?? ""
+    }
+    let session = source("MachineSession.swift")
+    let controller = source("MachineController.swift")
+    let usb = source("MachineUSBAttachments.swift")
+    check(!session.isEmpty && !controller.isEmpty && !usb.isEmpty, "VM state sources readable")
+    // 1. Save and hot-plug slots are released off main: the @MainActor session never ends
+    //    one itself (a quit from a main-queue drain would wait on it until the watchdog, S8).
+    if let range = session.range(of: "final class MachineSession") {
+        let mainActor = session[range.upperBound...]
+        for call in ["link.beginSuspend(", "link.endSuspend(", "link.endHotPlug("] {
+            check(!mainActor.contains(call), "MachineSession (main) never calls \(call)…)")
+        }
+    } else {
+        check(false, "MachineSession class found")
+    }
+    check(!usb.contains("defer { session.link.endHotPlug() }"),
+          "passthrough attach releases its hot-plug slot on the VM queue")
+    // 2. The quit waits out a hot-plug before its Suspend, and retries a busy slot.
+    check(controller.contains("whenNoHotPlug"), "quit settle waits on whenNoHotPlug")
+    check(controller.contains("MachineLink.hotPlugBusy"), "quit retries a Suspend refused USB busy")
+    // 3. A restore failure keeps a fingerprint-matched Suspended.vzvmsave (VZ 12 included).
+    check(!session.contains("restoreFailureDiscardsState"), "no restore error discards a matched state")
+    check(session.contains("throw checkpointState == nil ? ResumeFailedStateKept"),
+          "a failed resume of Suspended.vzvmsave keeps it and fails the start")
+    check(session.contains("func startFresh()"), "Start Fresh is the explicit discard")
+}
+
+// MARK: VM stop errors, failed-start lock, Secure Boot notice
+
+section("VMManager stop outcome")
+do {
+    struct StopFailed: Error {}
+    let failed = StopFailed()
+    equal(VMManager.stopOutcome(error: nil, state: .stopped, failures: 0), .stopped,
+          "a clean stop drains the waiters")
+    equal(VMManager.stopOutcome(error: failed, state: .stopped, failures: 0), .stopped,
+          "an error with the machine down still counts as stopped")
+    for state in [VZVirtualMachine.State.running, .paused, .error, .stopping] {
+        check(VMManager.stopOutcome(error: failed, state: state, failures: 0) != .stopped,
+              "a failed stop with the VM \(VMManager.stateName(state)) never drains as stopped")
+    }
+    equal(VMManager.stopOutcome(error: failed, state: .running, failures: 0), .retry(1),
+          "first failure re-attempts after 1 s")
+    equal(VMManager.stopOutcome(error: failed, state: .running, failures: 2), .retry(4),
+          "backoff doubles")
+    equal(VMManager.stopOutcome(error: failed, state: .running, failures: VMManager.stopRetryLimit),
+          .parked, "past the limit the waiters stay parked for the state observer")
+}
+
+section("Secure Boot block notice")
+do {
+    func blocked(linux: Bool = true, secureBoot: Bool = true, ranFor: TimeInterval? = 1.2,
+                 offset: Int64? = 4096, size: Int64? = 4096) -> Bool {
+        VMManager.secureBootLikelyBlocked(linux: linux, secureBoot: secureBoot, ranFor: ranFor,
+                                          consoleOffset: offset, consoleSize: size)
+    }
+    check(blocked(), "Linux + Secure Boot, ended in 1.2 s, silent console ⇒ notice")
+    check(blocked(size: 0), "console truncated or missing counts as silent")
+    check(!blocked(size: 4097), "a console that grew ⇒ the loader ran, no notice")
+    check(!blocked(ranFor: 6), "a run past the window ⇒ no notice")
+    check(!blocked(ranFor: VMManager.secureBootBlockWindow), "the window is exclusive")
+    check(!blocked(secureBoot: false), "Secure Boot off ⇒ no notice")
+    check(!blocked(linux: false), "macOS guest ⇒ no notice")
+    check(!blocked(ranFor: nil), "unknown start ⇒ no claim")
+    check(!blocked(offset: nil), "unknown console offset ⇒ no claim")
+}
+
+section("VM failed start & quit Force Stop confirm (source-pinned)")
+do {
+    let state = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
+        .appendingPathComponent("../../Sources/VeloxApp/State").standardizedFileURL
+    func source(_ name: String) -> String {
+        (try? String(contentsOf: state.appendingPathComponent(name), encoding: .utf8)) ?? ""
+    }
+    let session = source("MachineSession.swift")
+    let controller = source("MachineController.swift")
+    // failStart releases run.lock only after the VM is confirmed down (§11).
+    if let range = session.range(of: "private func failStart("),
+       let release = session.range(of: "runLock?.release()", range: range.upperBound..<session.endIndex),
+       let wait = session.range(of: "MachineSteps.waitStopped(link", range: range.upperBound..<session.endIndex) {
+        check(wait.lowerBound < release.lowerBound, "failStart waits for the stop before releasing run.lock")
+    } else {
+        check(false, "failStart found with its stop wait and lock release")
+    }
+    // The quit's Force Stop answer resolves only on a confirmed stop.
+    if let range = controller.range(of: "if force {"),
+       let end = controller.range(of: "return\n                }", range: range.upperBound..<controller.endIndex) {
+        let body = controller[range.upperBound..<end.lowerBound]
+        check(body.contains("whenStopped(timeout: forceStopConfirmWait)"),
+              "Force Stop answer confirms the VM is down")
+        check(!body.contains("forceStop(completion: finish)"),
+              "Force Stop answer never finishes on the stop request alone")
+    } else {
+        check(false, "quit Force Stop answer found")
+    }
+    check(session.contains("noteSecureBootBlock(ranFor: ranFor, consoleOffset: consoleOffset)"),
+          "vmEnded checks for a Secure Boot block")
+    check(session.contains("\"Secure Boot may have blocked boot.\""), "Secure Boot notice text")
+}
 
 // MARK: Summary
 

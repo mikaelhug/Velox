@@ -40,10 +40,29 @@ permissions:
 
 jobs:
   # ---------------------------------------------------------------------------
+  # 0) Minimum-macOS release-ordering gate (CLAUDE.md §3). Fails the release if it raises
+  #    LSMinimumSystemVersion / Package.swift's platform while the PREVIOUS v* tag (never the
+  #    one being released — the script excludes tags on HEAD) lacks Updater.meetsMinimumSystem:
+  #    clients on that release would install an app their Mac can't launch. Everything that
+  #    builds or publishes needs this job. fetch-depth: 0 = full history + tags; the script
+  #    fails closed on a shallow clone or a missing base tag.
+  # ---------------------------------------------------------------------------
+  min-os-order:
+    runs-on: ubuntu-24.04-arm
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false   # nothing here pushes
+          fetch-depth: 0
+      - name: Minimum-macOS raise must follow a release carrying the updater's OS refusal
+        run: bash Scripts/check-min-os-order.sh
+
+  # ---------------------------------------------------------------------------
   # 1) Guest (custom kernel + erofs rootfs) on a NATIVE arm64 Linux runner —
   #    Docker is preinstalled and linux/arm64 runs without qemu. Cached per-input.
   # ---------------------------------------------------------------------------
   guest:
+    needs: [min-os-order]
     runs-on: ubuntu-24.04-arm      # GitHub-hosted Linux arm64 (native — no qemu). NB: label is
                                     # `-arm`, not `-arm64`; ubuntu-26.04 has no hosted runner yet.
     steps:
@@ -148,7 +167,7 @@ jobs:
   #    ID + notarize when secrets exist). Gated on the guest build AND the lint.
   # ---------------------------------------------------------------------------
   app:
-    needs: [guest, lint-guest]
+    needs: [min-os-order, guest, lint-guest]
     runs-on: xcode-27     # macOS 27 + Xcode 27 (GitHub preview label; the SDK needs Xcode's SwiftUIMacros plugin)
     permissions:
       contents: write     # creates the GitHub Release

@@ -22,6 +22,7 @@ func printUsage() {
                       Boot the Linux guest engine (serial console on this terminal)
       velox status    Show host/environment info
       velox workspace Manage workspaces (see below)
+      velox vm        List and open virtual machines (see below)
       velox version   Show Velox and component versions
       velox update    Check GitHub for a newer Velox (--apply to install)
       velox help      Show this help
@@ -38,6 +39,10 @@ func printUsage() {
       velox workspace rm <name>              Delete one and its data, permanently
     Everything except container data is shared: the docker socket path never changes,
     so `docker` follows the active workspace with no reconfiguration.
+
+    Virtual machines — macOS and Linux VMs run by the Velox app:
+      velox vm ls                            List VMs and their state
+      velox vm open <name|id>                Open a VM's window in the Velox app
 
     Velox is a standard Docker engine on a unix socket. Reach it with the plain
     `docker` CLI via the `velox` Docker context (created on start):
@@ -339,6 +344,118 @@ func runWorkspace(_ args: [String]) -> Never {
     }
 }
 
+// MARK: - Virtual machines
+
+/// What `velox vm ls` shows in its STATE column. Read-only: nothing here keeps a lock,
+/// starts a VM or touches a disk.
+///
+/// - `running`: a VZ process has a file open inside the bundle (`VMProcessProbe`, the same
+///   owner classification the GUI uses, so a VM run by any Velox process counts).
+/// - `busy`: the run lock is held but no VZ process is up (starting or stopping).
+/// - `suspended`: a saved state is on disk.
+func machineState(_ listing: MachineListing, running: Set<String>) -> String {
+    switch listing.status {
+    case .notFound: return "not found"
+    case .unreadable: return "unreadable"
+    case .mismatched: return "mismatched"
+    case .ok:
+        let bundle = listing.bundle
+        if running.contains(Paths.comparablePath(bundle.url)) { return "running" }
+        if bundle.isRunLocked { return "busy" }
+        if bundle.hasSavedState { return "suspended" }
+        return "stopped"
+    }
+}
+
+/// Bundle paths (as `Paths.comparablePath`, since libproc reports resolved paths) of every
+/// Velox VM a VZ process has open right now. One probe pass per command: the CLI takes a
+/// snapshot, it never watches (§8).
+func runningMachineBundles() -> Set<String> {
+    var out = Set<String>()
+    for process in VMProcessProbe.discover() {
+        if case .veloxMachine(let path) = process.owner {
+            out.insert(Paths.comparablePath(URL(fileURLWithPath: path, isDirectory: true)))
+        }
+    }
+    return out
+}
+
+/// Resolve a VM by exact id first, then by case-insensitive name. Two VMs may share a name
+/// (names are labels, ids are identity), so an ambiguous name asks for the id.
+func machineListing(_ query: String, in listings: [MachineListing]) throws -> MachineListing {
+    let key = query.lowercased()
+    if let hit = listings.first(where: { $0.id == key }) { return hit }
+    let named = listings.filter { ($0.spec?.name ?? "").lowercased() == key }
+    if named.count == 1 { return named[0] }
+    if named.count > 1 {
+        throw VeloxError.machine("Several VMs are named “\(query)”: "
+            + named.map(\.id).joined(separator: ", ") + ". Use the id.")
+    }
+    throw VeloxError.machine("No VM named “\(query)”. Run `velox vm ls` to see them.")
+}
+
+private func pad(_ s: String, _ n: Int) -> String {
+    s.padding(toLength: max(n, s.count), withPad: " ", startingAt: 0)
+}
+
+func runMachines(_ args: [String]) -> Never {
+    do {
+        let listings = MachineStore.listings(try MachineStore.load())
+        switch args.first {
+        case "ls", "list", .none:
+            guard !listings.isEmpty else {
+                print("No VMs. Create one in the Velox app.")
+                exit(0)
+            }
+            let running = runningMachineBundles()
+            let names = listings.map { $0.spec?.name ?? "—" }
+            let width = max(4, names.map(\.count).max() ?? 4)
+            print("\(pad("ID", 8))  \(pad("NAME", width))  \(pad("OS", 5))  "
+                  + "\(pad("STATE", 10))  CPU  \(pad("MEMORY", 7))  PATH")
+            for (listing, name) in zip(listings, names) {
+                let spec = listing.spec
+                let os = spec?.guest.displayName ?? "—"
+                let cpu = spec.map { "\($0.cpuCount)" } ?? "—"
+                let mem = spec.map {
+                    $0.memoryBytes % (1 << 30) == 0
+                        ? "\($0.memoryBytes >> 30) GB" : "\($0.memoryBytes >> 20) MB"
+                } ?? "—"
+                let path = (listing.entry.path as NSString).abbreviatingWithTildeInPath
+                print("\(pad(listing.id, 8))  \(pad(name, width))  \(pad(os, 5))  "
+                      + "\(pad(machineState(listing, running: running), 10))  "
+                      + "\(pad(cpu, 3))  \(pad(mem, 7))  \(path)")
+            }
+
+        case "open":
+            guard args.count > 1 else { throw VeloxError.machine("Usage: velox vm open <name|id>") }
+            let target = try machineListing(args[1], in: listings)
+            guard let link = MachineDeepLink.open(target.id).url else {
+                throw VeloxError.machine("Invalid VM id “\(target.id)”.")
+            }
+            // LaunchServices routes the link to the Velox app (launching it if needed). The
+            // app owns the VM and its window; the CLI never boots a VM itself.
+            let open = Process()
+            open.executableURL = URL(fileURLWithPath: "/usr/bin/open")
+            open.arguments = [link.absoluteString]
+            try open.run()
+            open.waitUntilExit()
+            guard open.terminationStatus == 0 else {
+                throw VeloxError.machine("Couldn't open \(link.absoluteString). "
+                    + "Is the Velox app installed?")
+            }
+
+        default:
+            Log.error("unknown vm command: \(args[0])")
+            printUsage()
+            exit(2)
+        }
+        exit(0)
+    } catch {
+        Log.error("\(error)")
+        exit(1)
+    }
+}
+
 // MARK: - Dispatch
 
 func parseBind(_ args: [String]) -> BindMode {
@@ -367,6 +484,8 @@ case "status":
     runStatus()
 case "workspace", "workspaces", "ws":
     runWorkspace(Array(arguments.dropFirst()))
+case "vm", "vms", "machine", "machines":
+    runMachines(Array(arguments.dropFirst()))
 case "version", "--version", "-v":
     runVersion()
 case "update":

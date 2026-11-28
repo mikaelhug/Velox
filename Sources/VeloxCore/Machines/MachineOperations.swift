@@ -1,0 +1,578 @@
+import Foundation
+
+/// File-level operations on a Velox VM's bundle that the GUI's settings, context menus and
+/// "Add…" panel drive: **Duplicate**, **Relocate**, **add / grow a disk**, **Time Machine
+/// exclusion**, and **Add Existing** (open a `.veloxvm`). Delete is `MachineStore.delete(id:)`
+/// (moves only the package to the Trash, under the run lock) — not repeated here (§10).
+///
+/// Rules every operation keeps (CLAUDE.md §7, §10, §11):
+/// - **Never mutate an open disk.** Each operation that reads or writes disks holds the bundle's
+///   `run.lock` (`MachineBundle.acquireRunLock`) for its whole duration, so a VM can't start from
+///   the bundle mid-operation, and a running VM makes it throw `.machineInUse(name)`. The caller
+///   checks `MachineCapabilities` first for the menu state; the lock is the real guard.
+/// - **One copy mechanism.** Every byte copied goes through `Storage.cloneDataDisk` —
+///   `clonefile(2)` on one APFS volume, the hole-aware sparse copy otherwise. Disks are born
+///   only by `Storage.createBlankDisk` and grown only by `Storage.growDisk` (raw, never ASIF).
+/// - **The saved-state invariant** (`MachineSnapshots`). A saved state matches exactly one set of
+///   disk bytes and one hardware identity, so any disk edit or identity change deletes it first
+///   (`MachineSnapshots.discardSavedState`), and only when
+///   the caller passes `discardingSavedState: true` (the user confirmed "Discards the
+///   suspended state."). Duplicate refuses a suspended VM outright (S7).
+/// - **Failures clean up only what the call created.**
+///
+/// All calls are synchronous file I/O (a cross-volume copy can take minutes): run them off the
+/// main actor. `progress` is called from the calling thread with 0…1.
+public enum MachineOperations {
+
+    public typealias Progress = @Sendable (Double) -> Void
+
+    // MARK: - Duplicate
+
+    /// The default name for a copy: `"<name> Copy"`, trimmed so it stays within 64 characters.
+    public static func duplicateName(for name: String) -> String {
+        let suffix = " Copy"
+        let base = MachineSpec.normalized(name)
+        return String(base.prefix(64 - suffix.count)).trimmingCharacters(in: .whitespaces) + suffix
+    }
+
+    /// True when Duplicate into `directory` (default: next to the source) is instant and free:
+    /// same volume and that volume clones (APFS). False means a full copy of the used bytes —
+    /// the GUI should say so before starting.
+    public static func duplicateIsInstant(id: String, in directory: URL? = nil) throws -> Bool {
+        let (_, bundle, _) = try resolve(id)
+        let dir = directory ?? bundle.url.deletingLastPathComponent()
+        return Storage.moveIsHardLink(from: bundle.url, to: Paths.nearestExisting(dir).appendingPathComponent("x"))
+            && Storage.volumeSupportsCloning(dir)
+    }
+
+    /// Duplicate a **stopped** VM into a new bundle and list it right after the source.
+    ///
+    /// The copy gets a new VM id, a new MAC, new disk ids and a newly minted machine identifier
+    /// (`VZGenericMachineIdentifier` / `VZMacMachineIdentifier`) — `MachineSpec.duplicated` —
+    /// so both can run at once without a DHCP or identity clash (S7). The hardware model is
+    /// kept (it comes from the restore image). Copied: disks, macOS auxiliary storage, Linux
+    /// NVRAM, the thumbnail. Not copied: checkpoints, a saved state (refused), logs, locks.
+    ///
+    /// - Parameters:
+    ///   - name: the copy's name; default `duplicateName(for:)`.
+    ///   - directory: where the copy goes; default the source's folder.
+    /// - Returns: the new bundle (already in the manifest).
+    /// - Throws: `.machineInUse` while it runs; "Shut down first." when suspended; "Not enough
+    ///   space." when a cross-volume copy won't fit.
+    @discardableResult
+    public static func duplicate(id: String, name: String? = nil, in directory: URL? = nil,
+                                 progress: Progress? = nil) throws -> MachineBundle {
+        let (_, source, spec) = try resolve(id)
+        let lock = try source.acquireRunLock(name: spec.name)
+        defer { lock.release() }
+        guard !source.hasSavedState else { throw VeloxError.machine("Shut down first.") }
+        try refusePendingRevert(source)
+
+        var copy = spec.duplicated(name: name ?? duplicateName(for: spec.name))
+        try copy.validate()
+        copy.lastBooted = nil
+
+        // (source file, destination file) pairs, disks first.
+        let fm = FileManager.default
+        let dir = (directory ?? source.url.deletingLastPathComponent()).standardizedFileURL
+        try fm.createDirectory(at: dir, withIntermediateDirectories: true)
+        let target = MachineBundle(url: MachineBundle.availableURL(for: copy.name, in: dir))
+
+        var files: [(URL, URL)] = []
+        for (old, new) in zip(spec.disks, copy.disks) {
+            let src = source.diskURL(old)
+            guard fm.fileExists(atPath: src.path) else { throw VeloxError.machineDiskMissing(src) }
+            files.append((src, target.diskURL(new)))
+        }
+        for (src, dst) in [(source.auxiliaryStorageURL, target.auxiliaryStorageURL),
+                           (source.nvramURL, target.nvramURL)]
+        where fm.fileExists(atPath: src.path) {
+            files.append((src, dst))
+        }
+
+        let instant = Storage.moveIsHardLink(from: source.url, to: target.url)
+            && Storage.volumeSupportsCloning(dir)
+        if !instant {
+            try requireSpace(allocatedBytes(files.map(\.0)), at: dir)
+        }
+
+        // A new folder only (no intermediates), so a failure removes exactly what we made.
+        try fm.createDirectory(at: target.url, withIntermediateDirectories: false)
+        do {
+            try fm.createDirectory(at: target.disksDirectory, withIntermediateDirectories: false)
+            try copyFiles(files, progress: progress)
+            if fm.fileExists(atPath: source.thumbnailURL.path) {
+                try? fm.copyItem(at: source.thumbnailURL, to: target.thumbnailURL)
+            }
+            try target.saveSpec(copy)
+            target.setTimeMachineExcluded(copy.timeMachineExcluded)
+            Storage.fsyncDirectory(dir)
+            try MachineStore.mutate { manifest in
+                guard manifest.entry(id: copy.id) == nil else {
+                    throw VeloxError.machine("A VM with this id exists.")
+                }
+                let entry = MachineEntry(id: copy.id, path: target.url.path)
+                if let i = manifest.machines.firstIndex(where: { $0.id == id }) {
+                    manifest.machines.insert(entry, at: i + 1)
+                } else {
+                    manifest.machines.append(entry)
+                }
+            }
+        } catch {
+            try? fm.removeItem(at: target.url)
+            throw error
+        }
+        progress?(1)
+        Log.info("machines: duplicated \(spec.id) → \(copy.id) at \(target.url.path)")
+        return target
+    }
+
+    // MARK: - Relocate
+
+    /// What a relocation to a folder would cost, for the GUI to show before it starts.
+    public struct RelocationPreflight: Sendable, Equatable {
+        /// Same volume: an instant rename that needs no space.
+        public let sameVolume: Bool
+        /// Allocated bytes a copy writes (0 for a rename). Checkpoint clones lose their
+        /// sharing on another volume, so this can exceed what the bundle uses now.
+        public let bytesNeeded: Int64
+        /// Free space on the destination volume.
+        public let bytesAvailable: Int64
+
+        public var fits: Bool { sameVolume || bytesNeeded <= bytesAvailable }
+    }
+
+    public static func relocationPreflight(id: String, to directory: URL) throws -> RelocationPreflight {
+        let (_, bundle, _) = try resolve(id)
+        let dir = directory.standardizedFileURL
+        let same = Storage.moveIsHardLink(from: bundle.url, to: Paths.nearestExisting(dir).appendingPathComponent("x"))
+        return RelocationPreflight(
+            sameVolume: same,
+            bytesNeeded: same ? 0 : allocatedBytes(treeFiles(bundle.url).map {
+                bundle.url.appendingPathComponent($0)
+            }),
+            bytesAvailable: Storage.volumeFreeBytes(at: dir))
+    }
+
+    /// Move a **powered-off** VM's whole bundle into `directory` (checkpoints and a saved
+    /// state travel with it; a saved state is bound to the identity, not the path) and repoint
+    /// its manifest row. Holds the run lock and `config.lock` throughout.
+    ///
+    /// Same volume: one `rename(2)`. Another volume: a sparse copy into a hidden
+    /// `.<name>.veloxvm.tmp` folder, fsynced, renamed into place, the row repointed — and only
+    /// then the source removed, so a crash at any point leaves at least one complete bundle
+    /// the row (or Add Existing) can reach.
+    ///
+    /// - Parameter forceCopy: take the copy path even on one volume (selftest).
+    /// - Returns: the bundle at its new location. Callers holding the old `MachineBundle`
+    ///   must re-resolve.
+    @discardableResult
+    public static func relocate(id: String, to directory: URL, forceCopy: Bool = false,
+                                progress: Progress? = nil) throws -> MachineBundle {
+        let (_, bundle, resolved) = try resolve(id)
+        let fm = FileManager.default
+        let dir = directory.standardizedFileURL
+        let srcParent = Paths.comparablePath(bundle.url.deletingLastPathComponent())
+        if Paths.comparablePath(dir) == srcParent { return bundle }
+        let srcPath = Paths.comparablePath(bundle.url)
+        let dirPath = Paths.comparablePath(dir)
+        guard dirPath != srcPath, !dirPath.hasPrefix(srcPath + "/") else {
+            throw VeloxError.machine("Can't move a VM into itself.")
+        }
+
+        let lock = try bundle.acquireRunLock(name: resolved.name)
+        defer { lock.release() }
+        // config.lock too, across copy, repoint and remove: a settings edit or Time Machine
+        // toggle (`updateSpec`, allowed without the run lock) made mid-copy would otherwise
+        // land in the source's config.json and be deleted with it. A writer waits its bounded
+        // 5 s and then fails visibly instead.
+        let configLock = try FileLock(at: bundle.configLockURL, what: "VM settings")
+        defer { configLock.release() }
+        let spec = try bundle.loadSpec()
+        try fm.createDirectory(at: dir, withIntermediateDirectories: true)
+        let target = MachineBundle(url: MachineBundle.availableURL(
+            fileName: bundle.url.deletingPathExtension().lastPathComponent, in: dir))
+
+        let same = Storage.moveIsHardLink(from: bundle.url, to: target.url)
+        if same && !forceCopy {
+            guard rename(bundle.url.path, target.url.path) == 0 else {
+                throw VeloxError.machine("Couldn't move: \(String(cString: strerror(errno))).")
+            }
+            Storage.fsyncDirectory(dir)
+            Storage.fsyncDirectory(bundle.url.deletingLastPathComponent())
+            do {
+                try MachineStore.updatePath(id: id, to: target.url)
+            } catch {
+                _ = rename(target.url.path, bundle.url.path)
+                throw error
+            }
+            progress?(1)
+            Log.info("machines: moved \(id) → \(target.url.path)")
+            return target
+        }
+
+        let files = treeFiles(bundle.url)
+        try requireSpace(allocatedBytes(files.map { bundle.url.appendingPathComponent($0) }), at: dir)
+        let staging = dir.appendingPathComponent(".\(target.url.lastPathComponent).tmp",
+                                                 isDirectory: true)
+        try? fm.removeItem(at: staging)
+        do {
+            try copyTree(from: bundle.url, to: staging, files: files, progress: progress)
+            guard rename(staging.path, target.url.path) == 0 else {
+                throw VeloxError.machine("Couldn't move: \(String(cString: strerror(errno))).")
+            }
+            Storage.fsyncDirectory(dir)
+        } catch {
+            try? fm.removeItem(at: staging)
+            throw error
+        }
+        // A file-by-file copy drops the sticky exclusion attribute; re-apply from the spec.
+        target.setTimeMachineExcluded(spec.timeMachineExcluded)
+        do {
+            try MachineStore.updatePath(id: id, to: target.url)
+        } catch {
+            try? fm.removeItem(at: target.url)
+            throw error
+        }
+        // The new copy is complete and listed; the source is now redundant. Still under its
+        // run lock, so nothing can start from it while it goes.
+        do { try fm.removeItem(at: bundle.url) }
+        catch { Log.warn("machines: moved \(id), but couldn't remove \(bundle.url.path): \(error.localizedDescription)") }
+        progress?(1)
+        Log.info("machines: copied \(id) → \(target.url.path)")
+        return target
+    }
+
+    // MARK: - Disks
+
+    /// Add a blank raw sparse disk to a **powered-off** VM. Returns the new disk; its file is
+    /// `bundle.diskURL(disk)`. The guest sees it on next boot and must partition it.
+    @discardableResult
+    public static func addDisk(id: String, sizeBytes: UInt64,
+                               bus: MachineSpec.DiskSpec.Bus = .virtio,
+                               discardingSavedState: Bool = false) throws -> MachineSpec.DiskSpec {
+        let (_, bundle, resolved) = try resolve(id)
+        let lock = try bundle.acquireRunLock(name: resolved.name)
+        defer { lock.release() }
+        try refusePendingRevert(bundle)
+
+        // Edit the spec as it is *now*, under config.lock (§14): a spec read before the run
+        // lock would revert a concurrent field-wise writer and a session that just stopped.
+        let disk = MachineSpec.DiskSpec(sizeBytes: sizeBytes, bus: bus)
+        let url = bundle.diskURL(disk)
+        var created = false
+        do {
+            try bundle.updateSpec { spec in
+                spec.disks.append(disk)
+                try spec.validate()
+                try discardSavedStateIfAllowed(bundle, discardingSavedState)
+                try Storage.createBlankDisk(at: url, bytes: sizeBytes)
+                created = true
+            }
+        } catch {
+            if created { try? FileManager.default.removeItem(at: url) }
+            throw error
+        }
+        Log.info("machines: \(id) added disk \(disk.id) (\(sizeBytes >> 30) GiB)")
+        return disk
+    }
+
+    /// Grow one disk of a **powered-off** VM to `bytes` (whole 512-byte sectors). Never shrinks:
+    /// a smaller size throws. The guest must grow its partition and filesystem itself (a macOS
+    /// guest: Disk Utility; Linux: `growpart` + `resize2fs`).
+    public static func growDisk(id: String, diskID: String, toBytes bytes: UInt64,
+                                discardingSavedState: Bool = false) throws {
+        let (_, bundle, resolved) = try resolve(id)
+        let lock = try bundle.acquireRunLock(name: resolved.name)
+        defer { lock.release() }
+        try refusePendingRevert(bundle)
+
+        // Edit the spec as it is *now*, under config.lock (§14) — see `addDisk`.
+        try bundle.updateSpec { spec in
+            guard let index = spec.disks.firstIndex(where: { $0.id == diskID }) else {
+                throw VeloxError.machine("Disk not found.")
+            }
+            guard bytes > spec.disks[index].sizeBytes else {
+                throw VeloxError.machine("Disks can only grow.")
+            }
+            spec.disks[index].sizeBytes = bytes
+            try spec.validate()
+            let url = bundle.diskURL(id: diskID)
+            guard FileManager.default.fileExists(atPath: url.path) else {
+                throw VeloxError.machineDiskMissing(url)
+            }
+            try discardSavedStateIfAllowed(bundle, discardingSavedState)
+            // File first: a larger file than the spec says is harmless (VZ sizes from the
+            // file), a spec larger than the file is not.
+            try Storage.growDisk(at: url, toBytes: bytes)
+        }
+        Log.info("machines: \(id) grew disk \(diskID) to \(bytes >> 30) GiB")
+    }
+
+    // MARK: - Time Machine
+
+    /// Exclude (or include) the bundle from Time Machine and record it in the spec. Safe while
+    /// the VM runs: it touches only a folder attribute and one field of `config.json`, through
+    /// `updateSpec` — a running session must write its own fields the same way (never a whole
+    /// in-memory spec), or it reverts this one.
+    public static func setTimeMachineExcluded(id: String, _ excluded: Bool) throws {
+        let (_, bundle, _) = try resolve(id)
+        bundle.setTimeMachineExcluded(excluded)
+        guard isTimeMachineExcluded(bundle) == excluded else {
+            throw VeloxError.machine("Couldn't change the backup setting.")
+        }
+        try bundle.updateSpec { $0.timeMachineExcluded = excluded }
+    }
+
+    /// The bundle folder's actual exclusion attribute (it can differ from the spec after a
+    /// Finder copy or a restore from backup — the GUI can re-apply the spec).
+    public static func isTimeMachineExcluded(_ bundle: MachineBundle) -> Bool {
+        var url = bundle.url
+        url.removeCachedResourceValue(forKey: .isExcludedFromBackupKey)
+        return (try? url.resourceValues(forKeys: [.isExcludedFromBackupKey]))?
+            .isExcludedFromBackup ?? false
+    }
+
+    // MARK: - Settings edit
+
+    /// Write a settings window's edits: only the fields `draft` changed from `base`
+    /// (`MachineSpec.mergeSettings`), onto the spec as it is *now*, under config.lock — never a
+    /// whole in-memory spec, so a concurrent rename or a session's bookkeeping survives.
+    ///
+    /// A change to the built hardware (`MachineSpec.settingsChangeHardware`) holds the run lock
+    /// for the write (throws `.machineInUse` while the VM runs, here or in another process),
+    /// refuses a pending revert, and discards a saved state only with the user's consent — the
+    /// same sequence as `addDisk`. A vmnet change moves the IP reservation so it shows before
+    /// first boot (start would reserve it anyway).
+    @discardableResult
+    public static func editSpec(id: String, base: MachineSpec, draft: MachineSpec,
+                                discardingSavedState: Bool = false) throws -> MachineSpec {
+        let (_, bundle, _) = try resolve(id)
+        let hardware = MachineSpec.settingsChangeHardware(base: base, draft: draft)
+        let lock = hardware ? try bundle.acquireRunLock(name: base.name) : nil
+        defer { lock?.release() }
+        if hardware { try refusePendingRevert(bundle) }
+        let written = try bundle.updateSpec { spec in
+            spec.mergeSettings(from: base, to: draft)
+            spec.name = MachineSpec.normalized(spec.name)
+            try spec.validate()
+            if hardware { try discardSavedStateIfAllowed(bundle, discardingSavedState) }
+        }
+        let old = base.network, new = written.network
+        if old.mode == .vmnet, let oldID = old.networkID,
+           new.mode != .vmnet || new.networkID != oldID {
+            try? MachineNetworkStore.releaseReservation(networkID: oldID, mac: old.macAddress)
+        }
+        if new.mode == .vmnet, let newID = new.networkID,
+           old.mode != .vmnet || old.networkID != newID {
+            _ = try? MachineNetworkStore.ensureReservation(networkID: newID, mac: new.macAddress)
+        }
+        return written
+    }
+
+    // MARK: - Add Existing
+
+    /// What adding the `.veloxvm` at a URL would do, for the GUI to decide what to ask.
+    public enum ExistingBundleStatus: Sendable, Equatable {
+        /// Not listed: Add lists it.
+        case new(MachineSpec)
+        /// Already listed at this path.
+        case alreadyListed(MachineSpec)
+        /// Listed elsewhere, and that row's bundle is gone or no longer this VM: the user moved
+        /// it. Add repoints the row.
+        case moved(MachineSpec)
+        /// Another listed bundle has the same id: this is a Finder copy. Adding it needs a new
+        /// identity (`addExisting(at:asCopy: true)`), or both would share a MAC and identifier.
+        case copyOfListed(MachineSpec, listedName: String)
+    }
+
+    public static func inspectExisting(at url: URL) throws -> ExistingBundleStatus {
+        let bundle = MachineBundle(url: url)
+        guard bundle.url.pathExtension == MachineBundle.pathExtension else {
+            throw VeloxError.machine("Not a .veloxvm bundle.")
+        }
+        let spec = try bundle.loadSpec()
+        guard MachineSpec.isValidID(spec.id) else { throw VeloxError.machine("Invalid VM id.") }
+        guard let entry = try MachineStore.load().entry(id: spec.id) else { return .new(spec) }
+        if Paths.comparablePath(entry.bundle.url) == Paths.comparablePath(bundle.url) {
+            return .alreadyListed(spec)
+        }
+        guard let listed = try? entry.bundle.loadSpec(), listed.id == spec.id else {
+            return .moved(spec)
+        }
+        return .copyOfListed(spec, listedName: listed.name)
+    }
+
+    /// Add an existing `.veloxvm` (Open…, drag-in, double-click in Finder) to the list.
+    ///
+    /// - `.new` → listed. `.moved` → the row is repointed here. `.alreadyListed` → no-op.
+    /// - `.copyOfListed` → throws "Already listed." unless `asCopy`, which first gives this
+    ///   bundle a new id, MAC and machine identifier (disk ids and files kept) and discards its
+    ///   saved state. Refused when it has checkpoints: each carries the old identity's
+    ///   `config.json`, and a revert would bring it back — use Duplicate on the original.
+    ///
+    /// Returns the spec as listed.
+    @discardableResult
+    public static func addExisting(at url: URL, asCopy: Bool = false) throws -> MachineSpec {
+        let bundle = MachineBundle(url: url)
+        switch try inspectExisting(at: url) {
+        case .new:
+            return try MachineStore.register(bundleAt: bundle.url)
+        case .alreadyListed(let spec):
+            return spec
+        case .moved(let spec):
+            try MachineStore.updatePath(id: spec.id, to: bundle.url)
+            return spec
+        case .copyOfListed(let spec, _):
+            guard asCopy else { throw VeloxError.machine("Already listed.") }
+            let lock = try bundle.acquireRunLock(name: spec.name)
+            defer { lock.release() }
+            let checkpoints = (try? FileManager.default.contentsOfDirectory(
+                atPath: bundle.checkpointsDirectory.path))?.filter { !$0.hasPrefix(".") } ?? []
+            guard checkpoints.isEmpty else {
+                throw VeloxError.machine("Has checkpoints. Use Duplicate.")
+            }
+            try refusePendingRevert(bundle)
+            // Re-identify the spec as it is *now*, under config.lock (§14): the one inspected
+            // above predates the run lock.
+            try bundle.updateSpec { current in
+                guard current.id == spec.id else { throw VeloxError.machine("VM changed. Try again.") }
+                var fresh = current.duplicated(name: current.name)
+                fresh.disks = current.disks          // same files, same ids
+                fresh.created = current.created
+                fresh.lastBooted = current.lastBooted
+                try discardSavedStateIfAllowed(bundle, true)
+                current = fresh
+            }
+            return try MachineStore.register(bundleAt: bundle.url)
+        }
+    }
+
+    // MARK: - Internals
+
+    private static func resolve(_ id: String) throws -> (MachineEntry, MachineBundle, MachineSpec) {
+        guard let entry = try MachineStore.load().entry(id: id) else {
+            throw VeloxError.machine("VM not found.")
+        }
+        let bundle = entry.bundle
+        guard bundle.exists else { throw VeloxError.machine("Not found.") }
+        let spec = try bundle.loadSpec()
+        guard spec.id == id else { throw VeloxError.machine("That bundle is a different VM.") }
+        return (entry, bundle, spec)
+    }
+
+    private static func refusePendingRevert(_ bundle: MachineBundle) throws {
+        if MachineSnapshots.hasPendingRevert(bundle) {
+            throw VeloxError.machine("Revert pending. Open the VM first.")
+        }
+    }
+
+    /// The saved-state invariant: a disk or identity edit deletes the saved state
+    /// (`MachineSnapshots.discardSavedState`, the one function for it), but only with the
+    /// user's consent.
+    private static func discardSavedStateIfAllowed(_ bundle: MachineBundle, _ allowed: Bool) throws {
+        guard bundle.hasSavedState else { return }
+        guard allowed else { throw VeloxError.machine("Discards the suspended state.") }
+        try MachineSnapshots.discardSavedState(bundle)
+    }
+
+    /// Every regular file under `root` as a path relative to it, except the run lock (held by
+    /// the caller). Relative paths, because `FileManager`'s URL enumerator may hand back
+    /// `/private/var/…` for a `/var/…` root and break prefix arithmetic.
+    private static func treeFiles(_ root: URL) -> [String] {
+        entries(under: root, of: .typeRegular)
+            .filter { $0 != MachineBundle(url: root).runLockURL.lastPathComponent }
+    }
+
+    private static func entries(under root: URL, of type: FileAttributeType) -> [String] {
+        guard let walker = FileManager.default.enumerator(atPath: root.path) else { return [] }
+        var found: [String] = []
+        while let rel = walker.nextObject() as? String {
+            if walker.fileAttributes?[.type] as? FileAttributeType == type { found.append(rel) }
+        }
+        return found
+    }
+
+    /// Recreate `root`'s tree under `dest` (a new folder), copying `files` (relative paths)
+    /// through `Storage.cloneDataDisk`. Empty folders are kept (an empty `Checkpoints/`).
+    private static func copyTree(from root: URL, to dest: URL, files: [String],
+                                 progress: Progress?) throws {
+        let fm = FileManager.default
+        try fm.createDirectory(at: dest, withIntermediateDirectories: false)
+        let dirs = entries(under: root, of: .typeDirectory)
+        for rel in dirs {
+            try fm.createDirectory(at: dest.appendingPathComponent(rel, isDirectory: true),
+                                   withIntermediateDirectories: true)
+        }
+        try copyFiles(files.map { (root.appendingPathComponent($0), dest.appendingPathComponent($0)) },
+                      progress: progress)
+        Storage.fsyncDirectory(dest)
+        for rel in dirs { Storage.fsyncDirectory(dest.appendingPathComponent(rel, isDirectory: true)) }
+    }
+
+    /// Copy each pair with `Storage.cloneDataDisk`, reporting progress by allocated bytes.
+    private static func copyFiles(_ pairs: [(URL, URL)], progress: Progress?) throws {
+        let sizes = pairs.map { max(allocatedBytes([$0.0]), 1) }
+        let total = Double(sizes.reduce(0, +))
+        var done: Int64 = 0
+        for (i, (src, dst)) in pairs.enumerated() {
+            let before = done
+            let size = sizes[i]
+            let sub: Progress? = progress.map { report in
+                { @Sendable fraction in report((Double(before) + fraction * Double(size)) / total) }
+            }
+            try Storage.cloneDataDisk(from: src, to: dst, progress: sub)
+            done += size
+        }
+    }
+
+    private static func allocatedBytes(_ files: [URL]) -> Int64 {
+        files.reduce(Int64(0)) { sum, url in
+            let values = try? url.resourceValues(forKeys: [.totalFileAllocatedSizeKey])
+            return sum + Int64(values?.totalFileAllocatedSize ?? 0)
+        }
+    }
+
+    /// 1 GiB of headroom on top: filling a volume to the last byte breaks everything on it.
+    private static func requireSpace(_ bytes: Int64, at directory: URL) throws {
+        guard bytes + (1 << 30) <= Storage.volumeFreeBytes(at: directory) else {
+            throw VeloxError.machine("Not enough space.")
+        }
+    }
+}
+
+// MARK: - Settings merge
+
+extension MachineSpec {
+    /// Copy every settings-managed field that `draft` changed from `base` onto `self`.
+    /// Fields the settings window doesn't edit — identity, MAC, timestamps, disk sizes and
+    /// ids, Time Machine — are never touched; a disk edit carries only its bus.
+    public mutating func mergeSettings(from base: MachineSpec, to draft: MachineSpec) {
+        func take<T: Equatable>(_ path: WritableKeyPath<MachineSpec, T>) {
+            if draft[keyPath: path] != base[keyPath: path] { self[keyPath: path] = draft[keyPath: path] }
+        }
+        take(\.name); take(\.notes); take(\.icon)
+        take(\.cpuCount); take(\.memoryBytes)
+        take(\.display.widthPixels); take(\.display.heightPixels)
+        take(\.display.pixelsPerInch); take(\.display.autoResize); take(\.display.hdr)
+        take(\.installMedia)
+        take(\.network.mode); take(\.network.networkID); take(\.network.bridgeInterface)
+        take(\.shares)
+        take(\.audioOutput); take(\.audioInput)
+        take(\.clipboard); take(\.rosetta); take(\.nestedVirtualization); take(\.secureBoot)
+        take(\.pointer); take(\.capturesSystemKeys)
+        for disk in draft.disks {
+            guard let old = base.disks.first(where: { $0.id == disk.id }), old.bus != disk.bus,
+                  let i = disks.firstIndex(where: { $0.id == disk.id }) else { continue }
+            disks[i].bus = disk.bus
+        }
+    }
+
+    /// The edit from `base` to `draft` changes the built hardware (so it needs the VM off and
+    /// invalidates a saved state).
+    public static func settingsChangeHardware(base: MachineSpec, draft: MachineSpec) -> Bool {
+        var merged = base
+        merged.mergeSettings(from: base, to: draft)
+        return merged.hardwareFingerprint != base.hardwareFingerprint
+    }
+}

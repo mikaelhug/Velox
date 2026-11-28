@@ -16,10 +16,12 @@ import Foundation
 public final class InstanceLock {
     private var fd: Int32
 
-    /// Acquire the engine lock, or throw `VeloxError.engineAlreadyRunning` if another
-    /// Velox engine already holds it. The lock is released by `release()` or `deinit`.
-    public init(at url: URL) throws {
-        self.fd = try Self.openLocked(url)
+    /// Acquire the lock at `url`, or throw `busy` if another holder has it — by default
+    /// `VeloxError.engineAlreadyRunning`, for the engine lock. A VM bundle's `run.lock`
+    /// passes `.machineInUse(name)`: same mechanism, its own message (CLAUDE.md §10).
+    /// The lock is released by `release()` or `deinit`.
+    public init(at url: URL, busy: VeloxError = .engineAlreadyRunning) throws {
+        self.fd = try Self.openLocked(url, busy: busy)
     }
 
     /// Release the lock. Idempotent; also runs from `deinit` and, ultimately, on process exit.
@@ -36,13 +38,13 @@ public final class InstanceLock {
     /// releases it when the process exits. For the CLI, where the process is the engine
     /// and there is no separate stop event. The fd is deliberately never closed.
     public static func acquireForProcess(at url: URL) throws {
-        _ = try openLocked(url) // fd intentionally leaked: held until process exit
+        _ = try openLocked(url, busy: .engineAlreadyRunning) // fd intentionally leaked: held until process exit
     }
 
     /// Open `url` (creating it if needed) and take an exclusive, non-blocking `flock`.
     /// `O_CLOEXEC` keeps child processes (e.g. spawned `docker` CLIs) from inheriting
     /// the lock fd. Returns the locked fd; the caller owns its lifetime.
-    private static func openLocked(_ url: URL) throws -> Int32 {
+    private static func openLocked(_ url: URL, busy: VeloxError) throws -> Int32 {
         let fd = open(url.path, O_RDONLY | O_CREAT | O_CLOEXEC, 0o644)
         guard fd >= 0 else {
             throw VeloxError.socketSetupFailed("open(\(url.lastPathComponent))", errno)
@@ -50,7 +52,7 @@ public final class InstanceLock {
         if flock(fd, LOCK_EX | LOCK_NB) != 0 {
             let err = errno
             close(fd)
-            if err == EWOULDBLOCK { throw VeloxError.engineAlreadyRunning }
+            if err == EWOULDBLOCK { throw busy }
             throw VeloxError.socketSetupFailed("flock(\(url.lastPathComponent))", err)
         }
         return fd

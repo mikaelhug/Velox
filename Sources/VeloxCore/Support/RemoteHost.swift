@@ -51,9 +51,7 @@ public struct RemoteHost: Codable, Sendable, Equatable, Identifiable {
 
     /// 8 hex characters — 4 bytes of randomness. Collisions only matter within one
     /// user's own host list, and `RemoteHostStore.create` rejects a duplicate id anyway.
-    public static func newID() -> String {
-        (0..<4).map { _ in String(format: "%02x", UInt8.random(in: 0...255)) }.joined()
-    }
+    public static func newID() -> String { ShortID.make() }
 
     /// Tolerant decode, matching `Workspace`: a manifest written by a newer or older build
     /// must never fail to load over a key that has a sensible default.
