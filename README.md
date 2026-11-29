@@ -2,12 +2,12 @@
 
 # Velox
 
-**A fast, lean, open-source way to run Docker on Apple-silicon Macs.**
+**A fast, lean, open-source way to run Docker — and macOS and Linux VMs — on Apple-silicon Macs.**
 
 100% Swift host · stock Docker Engine · custom kernel.org kernel · no Electron, no Go, no background daemons
 
 [![Latest release](https://img.shields.io/github/v/release/mikaelhug/Velox)](https://github.com/mikaelhug/Velox/releases)
-![Platform](https://img.shields.io/badge/platform-macOS%2015%2B%20%C2%B7%20Apple%20Silicon-blue)
+![Platform](https://img.shields.io/badge/platform-macOS%2027%2B%20%C2%B7%20Apple%20Silicon-blue)
 ![Swift](https://img.shields.io/badge/host-100%25%20Swift-orange)
 [![License](https://img.shields.io/badge/license-LGPL--2.1+-blue)](LICENSE)
 
@@ -37,6 +37,9 @@ the raw values and a runnable harness in
   `docker compose` / `docker buildx` work on a clean Mac with no Docker Desktop —
   and it never overwrites a compose/buildx you already have.
 - **Reach containers by name** at `<name>.velox.local` — details below.
+- **Virtual machines.** macOS and Linux VMs beside the engine, in the same app: checkpoints,
+  suspend and resume, instant APFS duplicates, and other apps' VMs in the same list —
+  [details below](#virtual-machines).
 - **Switchable workspaces.** Park a whole project — containers, images, volumes,
   networks, build cache — and switch to a clean or cloned one in a couple of
   seconds, then switch back with everything as you left it. Duplicating a
@@ -334,7 +337,7 @@ survives a crash, a power-off and in-place updates. Freed space goes back to mac
 
 ## How it's built
 
-- **One Swift process** hosts everything: VM lifecycle, the Docker-API VSOCK
+- **One Swift process** hosts everything: the engine and user VMs, the Docker-API VSOCK
   proxy, port forwarding, DNS and the SwiftUI app. The only privileged piece
   is a tiny optional root helper for `<1024` ports and the named-access route.
 - **Apple's in-kernel networking (VZNAT)** is the container datapath — no

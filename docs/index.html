@@ -6,14 +6,14 @@
     <title>Velox - fast Docker on Apple Silicon Macs</title>
     <meta
       name="description"
-      content="Velox is a fast, lean, open-source Docker Desktop alternative for Apple Silicon Macs. It runs a real Docker Engine with the stock Docker CLI, a native Mac app, and reproducible benchmarks."
+      content="Velox is a fast, lean, open-source Docker Desktop alternative for Apple Silicon Macs. It runs a real Docker Engine with the stock Docker CLI, macOS and Linux virtual machines, a native Mac app, and reproducible benchmarks."
     >
     <meta name="theme-color" content="#090a0d">
     <link rel="canonical" href="https://mikaelhug.github.io/Velox/">
     <meta property="og:title" content="Velox - fast Docker on Apple Silicon Macs">
     <meta
       property="og:description"
-      content="A lightweight Docker Desktop alternative for macOS: stock Docker Engine, native Swift host, direct container names, and a small idle footprint."
+      content="A lightweight Docker Desktop alternative for macOS: stock Docker Engine, macOS and Linux VMs, native Swift host, direct container names, and a small idle footprint."
     >
     <meta property="og:type" content="website">
     <meta property="og:url" content="https://mikaelhug.github.io/Velox/">
@@ -36,7 +36,7 @@
         "name": "Velox",
         "applicationCategory": "DeveloperApplication",
         "operatingSystem": "macOS 27+ on Apple Silicon",
-        "description": "A fast, lean, open-source Docker Desktop alternative for Apple Silicon Macs.",
+        "description": "A fast, lean, open-source Docker Desktop alternative for Apple Silicon Macs, with macOS and Linux virtual machines.",
         "softwareVersion": "__VELOX_VERSION__",
         "url": "https://mikaelhug.github.io/Velox/",
         "downloadUrl": "https://github.com/mikaelhug/Velox/releases",
@@ -95,9 +95,9 @@
         <p class="badge">Open source · Docker Desktop alternative for Apple Silicon</p>
         <h1>Velox</h1>
         <p class="lede">
-          A fast, lean way to run a real Docker Engine on macOS with the stock
-          Docker CLI, a native Swift host, and a self-contained app that gets
-          out of your way.
+          A fast, lean way to run a real Docker Engine — and macOS and Linux
+          virtual machines — on your Mac, with the stock Docker CLI, a native
+          Swift host, and a self-contained app that gets out of your way.
         </p>
         <div class="actions" aria-label="Primary actions">
           <a class="button primary" href="#install">Install Velox</a>
@@ -341,8 +341,9 @@ curl http://web.velox.local
         </div>
         <div class="architecture-list">
           <p>
-            The host is Swift on Apple's <code>Virtualization.framework</code>.
-            Networking uses Apple's in-kernel VZNAT datapath.
+            The host is Swift on Apple's <code>Virtualization.framework</code>,
+            for the engine and for user VMs alike. Networking uses Apple's
+            in-kernel VZNAT datapath.
           </p>
           <p>
             The guest uses a kernel.org kernel, a static Rust init process, a
