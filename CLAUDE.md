@@ -194,7 +194,7 @@ pull a newer build. It is backed by `velox update`:
 - `velox update --apply` downloads and installs the new release.
 - Any UI added later must wire its "Update" button to this same code path
   (`Updater` in `Sources/VeloxCore/Support/Updater.swift`) — do not fork the logic.
-- **Raising the minimum macOS is a two-release sequence.** The updater refuses a bundle whose
+- **Raising the minimum macOS is a two-release sequence** (step-by-step runbook: `docs/RELEASING.md`). The updater refuses a bundle whose
   `LSMinimumSystemVersion` the running Mac can't meet (`Updater.meetsMinimumSystem`). That
   refusal must already be in a **published** release before any release that raises
   `LSMinimumSystemVersion` (`Scripts/build-app.sh`) or `Package.swift`'s platform: an older
