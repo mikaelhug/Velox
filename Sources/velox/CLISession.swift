@@ -109,14 +109,9 @@ final class CLISession: @unchecked Sendable {
     /// but rides the runtime's Docker client and activity counter.
     private func startSaver(_ runtime: EngineRuntime) {
         guard prefs.resourceSaverEnabled else { return }
-        let mode = ResourceSaver.modeForThisOS
-        let saver = ResourceSaver(
-            manager: manager, docker: runtime.docker,
-            fullMemoryBytes: prefs.resources.memoryBytes,
-            floorBytes: prefs.resourceSaverFloorBytes,
-            idleMinutes: prefs.resourceSaverMinutes,
-            mode: mode, activity: runtime.activity)
-        if mode == .nap { saver.onNap = { [weak self] in self?.nap() } }
+        let saver = ResourceSaver(docker: runtime.docker, idleMinutes: prefs.resourceSaverMinutes,
+                                  activity: runtime.activity)
+        saver.onNap = { [weak self] in self?.nap() }
         saver.start()
         self.saver = saver
     }

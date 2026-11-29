@@ -155,12 +155,10 @@ struct MenuBarContentView: View {
         .controlSize(.small)
     }
 
-    /// Status line. While Resource Saver is reclaiming idle RAM, say so — it
-    /// matches the moon badge on the menu-bar icon.
+    /// Status line.
     /// Text and tint come from the one engine mapping (`MachineStatus.engine`, §10), so the
     /// header agrees with the control beside it and with the VMs tab.
     private func statusText(_ status: MachineStatus) -> String {
-        if engine.state.isRunning && engine.isResourceSaving { return "Velox is idle" }
         return "Velox is \(status.text.lowercased())"
     }
 

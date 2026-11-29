@@ -151,7 +151,7 @@ import VeloxCore
           VMConfiguration.stableMACAddress(at: Paths.macAddress).string, "NIC carries the stable MAC")
     equal(config.socketDevices.count, 1, "one vsock device")
     equal(config.entropyDevices.count, 1, "one entropy device")
-    equal(config.memoryBalloonDevices.count, 1, "one balloon")
+    equal(config.memoryBalloonDevices.count, 0, "no balloon: Resource Saver naps (macOS 27 balloon frees nothing)")
     equal(config.cpuCount, 2, "requested vCPUs")
     equal(config.memorySize, UInt64(2 << 30), "requested RAM")
     let tags = config.directorySharingDevices.compactMap { ($0 as? VZVirtioFileSystemDeviceConfiguration)?.tag }

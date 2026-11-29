@@ -199,14 +199,6 @@ do {
     // swap=0 means no swap advertised.
     var noSwap = VeloxConfig.default; noSwap.swapGiB = 0
     equal(noSwap.resources.swapMiB, 0, "swap off → 0 MiB")
-
-    // Resource Saver floor: ¼ of RAM clamped to [512 MiB, 1 GiB].
-    var big = VeloxConfig.default; big.memoryGiB = 16
-    equal(big.resourceSaverFloorBytes, 1024 * 1024 * 1024, "floor clamped to 1 GiB ceiling")
-    var small = VeloxConfig.default; small.memoryGiB = 1
-    equal(small.resourceSaverFloorBytes, 512 * 1024 * 1024, "floor clamped to 512 MiB minimum")
-    var mid = VeloxConfig.default; mid.memoryGiB = 3
-    equal(mid.resourceSaverFloorBytes, 768 * 1024 * 1024, "floor is ¼ of RAM in the band")
 } catch {
     failures += 1
     print("FAIL  Resources threw: \(error)")
@@ -2511,8 +2503,7 @@ section("Engine nap")
     }
     func napSaver(_ api: FakeDaemonAPI, _ activity: ActivityCounter) -> (ResourceSaver, Locked<Int>) {
         let naps = Locked(0)
-        let saver = ResourceSaver(manager: VMManager(), docker: api, fullMemoryBytes: 1 << 30,
-                                  floorBytes: 1 << 29, idleMinutes: 0, mode: .nap, activity: activity)
+        let saver = ResourceSaver(docker: api, idleMinutes: 0, activity: activity)
         saver.onNap = { naps.withLock { $0 += 1 } }
         return (saver, naps)
     }

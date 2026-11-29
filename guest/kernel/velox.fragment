@@ -122,7 +122,7 @@ CONFIG_VIRTIO_FS=y
 CONFIG_BINFMT_MISC=y
 
 # --- Nested virtualization: KVM inside the guest (opt-in host setting) ---
-# On M3+ Macs (VZ nested virt, macOS 15+) the guest kernel can itself host VMs:
+# On M3+ Macs (VZ nested virt) the guest kernel can itself host VMs:
 # /dev/kvm appears, and containers granted it (--device /dev/kvm) run QEMU/
 # Firecracker at hardware speed — something neither Docker Desktop nor OrbStack
 # offers. Cost: ~1 MiB of resident kernel text (measured at adoption), and

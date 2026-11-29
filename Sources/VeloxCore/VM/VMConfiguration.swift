@@ -2,7 +2,7 @@ import Foundation
 import Virtualization
 
 /// Builds a validated `VZVirtualMachineConfiguration` for the Linux guest: the linux
-/// boot loader, serial console, entropy source, memory balloon, root + data block
+/// boot loader, serial console, entropy source, root + data block
 /// devices, VirtioFS shares, VZNAT networking, and the VSOCK device.
 public enum VMConfiguration {
     /// The guest NIC's MAC: created once, then the same on every boot.
@@ -208,7 +208,6 @@ public enum VMConfiguration {
 
         config.serialPorts = [Console.makeSerialPort(write: consoleOutput ?? .standardOutput)]
         config.entropyDevices = [VZVirtioEntropyDeviceConfiguration()]
-        config.memoryBalloonDevices = [VZVirtioTraditionalMemoryBalloonDeviceConfiguration()]
 
         // VSOCK device for the Docker API bridge (host ↔ guest). Only one
         // virtio socket device is allowed per VM.

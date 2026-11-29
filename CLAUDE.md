@@ -337,8 +337,8 @@ connections stall and serialize on the VM queue.
   `DockerClient` (one persistent VSOCK connection over `HTTPCodec`, straight to
   dockerd — *not* the unix-socket proxy), reconciling the instant a container
   changes. Result: a published port is reachable in ~0.4s vs 2–28s when polled.
-- **Resource Saver stops the idle engine on macOS 27** (`ResourceSaver.Mode.nap`; the balloon
-  returns nothing there): after the idle countdown — nothing active (paused/restarting count), no
+- **Resource Saver stops the idle engine** — a nap is its only behaviour (macOS 27's memory
+  balloon returns nothing to the host, so the engine carries no balloon device): after the idle countdown — nothing active (paused/restarting count), no
   Docker-API connection or in-process request in flight (`ActivityCounter`, read live: its edges
   can arrive out of order), no Docker event — the front end calls
   `EngineRuntime.releaseDockerSocketIfIdle()` (stop accepting, then decline if a client got in —
@@ -357,9 +357,7 @@ connections stall and serialize on the VM queue.
   `followingDocker` (waits, never resumes), both `EngineDockerClient`s that outlive every nap.
   And a stopped container dockerd would restart on boot (`always`,
   `on-failure` with a non-zero exit) vetoes the stop rather than being resurrected by it.
-  **Balloon mode (`Mode.balloon`) is an env-override diagnostic only**: with the macOS 27
-  minimum it is reachable solely via `VELOX_RESOURCE_SAVER_MODE=balloon`. Deleting it is an
-  engine change, deferred to a change gated on `docs/bench/run.sh all` — don't extend it.
+  Don't re-add a balloon mode: it was removed (2026-11) because it freed nothing on 27.
 - The **informer rule:** the event is only the *trigger*; a full reconcile (the
   `containers()` list) is the source of truth, re-run on every (re)connect — so a
   missed event or a daemon restart self-heals. Never trust event deltas alone.

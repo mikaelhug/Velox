@@ -510,21 +510,6 @@ public final class VMManager: NSObject, VZVirtualMachineDelegate, VZUSBControlle
         }
     }
 
-    /// Adjust the guest's effective memory ceiling at runtime via the virtio
-    /// memory balloon. Setting `bytes` below the configured `memorySize` inflates
-    /// the balloon, so the guest returns that many pages to the host (host RSS
-    /// drops); setting it back to the full size deflates it and returns the RAM.
-    /// Resource Saver uses this to shrink Velox's footprint while idle. No-op if
-    /// the VM isn't running or has no traditional balloon device. Runs on the VM
-    /// queue, as all Virtualization.framework access must.
-    public func setMemoryTarget(_ bytes: UInt64) {
-        queue.async {
-            guard let balloon = self.vm?.memoryBalloonDevices.first
-                    as? VZVirtioTraditionalMemoryBalloonDevice else { return }
-            balloon.targetVirtualMachineMemorySize = bytes
-        }
-    }
-
     /// Flush the guest's filesystems (via the relay's control port) so the data
     /// disk is durable, then stop the VM. The guest has no ACPI shutdown path
     /// (vinit is a bare PID 1, not an init system), so we sync explicitly over

@@ -520,10 +520,7 @@ private struct ResourceSaverSection: View {
         } header: {
             Text("Resource Saver")
         } footer: {
-            // macOS 27: the balloon returns nothing, so the saver stops the VM instead.
-            Text(ResourceSaver.modeForThisOS == .nap
-                 ? "Stops the idle engine. Resumes on demand."
-                 : "Frees memory while no containers run.")
+            Text("Stops the idle engine. Resumes on demand.")
         }
     }
 }

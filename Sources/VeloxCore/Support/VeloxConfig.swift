@@ -11,9 +11,9 @@ public struct VeloxConfig: Codable, Sendable, Equatable {
     public var swapGiB: Int
     public var fileShares: [String]      // absolute host directory paths
     public var launchAtLogin: Bool
-    /// Resource Saver: when no containers have been running for
-    /// `resourceSaverMinutes`, reclaim guest RAM (inflate the balloon) until a
-    /// container starts again. Mirrors Docker Desktop's Resource Saver.
+    /// Resource Saver: when the engine has been idle for `resourceSaverMinutes`,
+    /// stop the VM and keep the Docker socket; the next client boots it again
+    /// (`ResourceSaver`, `EngineNap`). Mirrors Docker Desktop's Resource Saver.
     public var resourceSaverEnabled: Bool
     public var resourceSaverMinutes: Int
     /// "Don't ask again" opt-out for the docker-context switch suggestion. Default
@@ -163,14 +163,6 @@ public struct VeloxConfig: Codable, Sendable, Equatable {
     public var dataDiskURL: URL {
         let dir = dataDirectory.map { URL(fileURLWithPath: $0, isDirectory: true) } ?? Paths.root
         return dir.appendingPathComponent("data.img")
-    }
-
-    /// Floor of guest memory while in Resource Saver mode (bytes). We never
-    /// balloon below this so dockerd/containerd stay responsive enough to notice
-    /// the next container start. ¼ of configured RAM, clamped to [512 MiB, 1 GiB].
-    public var resourceSaverFloorBytes: UInt64 {
-        let quarter = (UInt64(max(1, memoryGiB)) * 1024 * 1024 * 1024) / 4
-        return min(max(quarter, 512 * 1024 * 1024), 1024 * 1024 * 1024)
     }
 
     /// Where the New VM sheet puts a bundle unless the user picks another folder.

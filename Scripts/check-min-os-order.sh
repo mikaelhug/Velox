@@ -70,6 +70,7 @@ self_test() {
     t plist   "$(echo '    <key>LSMinimumSystemVersion</key><string>27.0</string>' | parse_plist_min)" "27.0"
     t plist0  "$(echo 'no key here' | parse_plist_min)" ""
     t pkg-v   "$(echo '        .macOS(.v15)' | parse_package_min)" "15"
+    t pkg-v27 "$(echo '        .macOS(.v27)' | parse_package_min)" "27"
     t pkg-v_  "$(echo '        .macOS(.v10_15)' | parse_package_min)" "10.15"
     t pkg-str "$(echo '        .macOS("27.0")' | parse_package_min)" "27.0"
     t pkg-bad "$(echo '        .macOS(someVar)' | parse_package_min)" ""

@@ -1,7 +1,7 @@
 import Foundation
 
-// Engine nap: what Resource Saver does on a macOS release whose memory balloon returns nothing
-// to the host (macOS 27 — see `ResourceSaver.Mode`). After the idle period with nothing running
+// Engine nap: what Resource Saver does to an idle engine (macOS 27's memory balloon returns
+// nothing to the host — see `ResourceSaver`). After the idle period with nothing running
 // and nothing connected, the front end stops the VM the ordinary way (plumbing down, guest
 // flushed, VM powered off), but keeps `~/.velox/docker.sock` listening. The first client that
 // connects boots the engine again, and its connection is carried over into the new engine as if
