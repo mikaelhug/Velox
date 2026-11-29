@@ -107,14 +107,18 @@ public enum Updater {
     /// The app's `CFBundleIdentifier` (Scripts/build-app.sh).
     public static let appBundleID = "dev.velox.VeloxApp"
 
+    /// The Velox app is running (another process than this one). Snapshot, not a watch (§8).
+    public static func appIsRunning() -> Bool {
+        let me = ProcessInfo.processInfo.processIdentifier
+        return NSRunningApplication.runningApplications(withBundleIdentifier: appBundleID)
+            .contains { $0.processIdentifier != me && !$0.isTerminated }
+    }
+
     /// Why the CLI must not apply an update right now, or nil. The app owns the update while it
     /// runs: only it can settle its VMs first (§14). A Velox VM without the app (a CLI
     /// `velox start`) is refused too — its binary is the bundle being swapped.
     static func cliApplyRefusal() -> String? {
-        let me = ProcessInfo.processInfo.processIdentifier
-        let appRunning = NSRunningApplication.runningApplications(withBundleIdentifier: appBundleID)
-            .contains { $0.processIdentifier != me && !$0.isTerminated }
-        return cliApplyRefusal(appRunning: appRunning,
+        cliApplyRefusal(appRunning: appIsRunning(),
                                veloxVMRunning: VMProcessProbe.discover().contains { $0.owner.isVelox })
     }
 

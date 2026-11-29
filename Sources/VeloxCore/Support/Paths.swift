@@ -29,6 +29,10 @@ public enum Paths {
     /// running, so a second one (app or `velox start`) refuses to boot rather than
     /// attach the same data.img and fight over the docker socket / published ports.
     public static var engineLock: URL { root.appendingPathComponent("engine.lock") }
+    /// Which process serves the named-access DNS port (`NameService`): an exclusive `flock`
+    /// here means "I own 127.0.0.1:<dnsPort>". Separate from `engineLock` — the app serves VM
+    /// names with no engine running.
+    public static var namesLock: URL { root.appendingPathComponent("names.lock") }
     /// User preferences persisted by the GUI (resources, file shares, etc.).
     public static var config: URL { root.appendingPathComponent("config.json") }
     /// The guest NIC's MAC address, kept across boots (`VMConfiguration.stableMACAddress`).

@@ -30,6 +30,9 @@ public final class DockerEventsWatcher: @unchecked Sendable {
     private var lastTCP: Set<PublishedPort> = []
     private var lastUDP: Set<PublishedPort> = []
     private var lastSubnets: Set<String> = []
+    /// Set by `stop()`: a reconcile already in flight must not republish names into the shared
+    /// registry after the runtime cleared them (a stopped engine would resolve again).
+    private var stopped = false
     /// Coalesces event-driven reconciles so a healthcheck / `compose up` storm collapses
     /// to one `containers()` fetch instead of one per event (CLAUDE.md §8).
     private var coalescer: Coalescer?
@@ -92,6 +95,7 @@ public final class DockerEventsWatcher: @unchecked Sendable {
     }
 
     public func stop() {
+        stateLock.lock(); stopped = true; stateLock.unlock()
         coalescer?.cancel()
         coalescer = nil
         task?.cancel()
@@ -260,10 +264,17 @@ public final class DockerEventsWatcher: @unchecked Sendable {
             Log.warn("named-access: compose service name(s) \(ambiguous.sorted().joined(separator: ", ")) "
                      + "are used by more than one project — use <service>.<project>.\(NamedAccess.domain) instead")
         }
-        names?.update(nameMap)
+        if let names { publishNames(names, nameMap) }
         let tcp = Set(tcpBinds.map { PublishedPort(port: $0.key, hostIP: PublishedPort.resolveHostIP($0.value)) })
         let udp = Set(udpBinds.map { PublishedPort(port: $0.key, hostIP: PublishedPort.resolveHostIP($0.value)) })
         if commit(tcp, udp) { onPorts(tcp, udp) } // idempotent reconcile; safe outside the lock
+    }
+
+    /// Publish under `stateLock` so it is atomic with `stop()`'s flag: once `stop()` returns, no
+    /// reconcile can repopulate the `.engine` names the runtime is about to clear.
+    private func publishNames(_ names: NameRegistry, _ map: [String: in_addr_t]) {
+        stateLock.lock(); defer { stateLock.unlock() }
+        if !stopped { names.update(map, source: .engine) }
     }
 
     /// Atomically diff + store the bridge-subnet set; returns whether it changed.

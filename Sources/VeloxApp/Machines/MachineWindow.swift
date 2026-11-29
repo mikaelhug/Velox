@@ -374,7 +374,7 @@ private struct MachineWindowContent: View {
                 Text("VM files are missing.")
             } actions: {
                 Button("Check Again") { session.refreshBundleFacts() }
-                if caps.removeFromList.isAllowed, let controller = session.controller {
+                if caps.removeFromList.isAllowed, session.controller != nil {
                     Button("Remove from List…") { confirmRemove = true }
                 }
             }

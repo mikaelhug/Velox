@@ -31,9 +31,28 @@ pillars that deliver it:
    OrbStack's moat, out of scope; VZNAT keeps us on-par-or-better within VZ.)
    **Direct named access** (`<name>.velox.local` → the container's *real* IP, any
    protocol — OrbStack-style, no `-p`) is **pure DNS + routing, never a proxy or
-   netstack**: a loopback DNS responder (`NameDNSResponder`, reached via
-   `/etc/resolver/velox.local`) answers names from the event-driven container map
-   (`NameRegistry`, filled by `DockerEventsWatcher`); a porthelper-installed host route
+   netstack**: one app-level `NameService` owns the loopback DNS responder
+   (`NameDNSResponder`, reached via `/etc/resolver/velox.local`) and the `NameRegistry`
+   (per-source maps: `.engine` from `DockerEventsWatcher`, `.machines` from the VM layer →
+   `<vm>.vm.velox.local`). **Which process serves the port is decided by ONE lock,
+   `~/.velox/names.lock`** (`Paths.namesLock`, `flock` like `engine.lock`): `NameService.start()`
+   binds if it gets the lock, else one background thread blocks in `flock(LOCK_EX)` and binds
+   when the kernel hands it over (the holder stopped, quit, or was SIGKILLed — an event, §8).
+   The app starts it at launch and keeps it for its lifetime (its VMs + its engine's
+   containers); a CLI-only `velox start` does the same for its engine. No cross-process
+   handover protocol, no name maps posted between processes — don't re-add one (§10).
+   **Accepted limitation:** only the lock holder's registry answers, so while the app runs a
+   `velox start` engine's containers don't resolve (and while a `velox start` holds it, the
+   app's VMs don't) until the holder quits. `<x>.vm.velox.local` falls back to a container `<x>.vm`
+   when no VM has that name (compose project `vm`); `velox dns on|off` notifies the app to re-read the setting, and every
+   resolver apply in a process is serialized (`PortHelperManager.applyResolver`) — so in the
+   serving process a stopped or napping engine answers a fast NXDOMAIN. Apex `velox.local` is NOERROR (SOA/NODATA),
+   out-of-zone is REFUSED, and a well-formed query is never dropped. The resolver file is
+   optional: `VeloxConfig.containerDNSNames` (Settings, `velox dns on|off`) writes or removes it
+   through the one `PortHelperManager.setResolver` path, decided by `ResolverPlan`; off touches
+   nothing else (routes, ports, forwarding guard, VMs) — it is the escape hatch for VPNs that
+   take over DNS (Cloudflare WARP; README has the Split-Tunnel guidance). Don't change the
+   domain, port or resolver-file format. A porthelper-installed host route
    (`NamedAccessRouter`) carries the Mac to the container subnet over VZNAT; and `vinit`
    adds one `nft` allow for the gateway IP in **both** dockerd-29 host→container drop
    chains (`filter-FORWARD` *and* `raw-PREROUTING`), re-asserted event-driven: the
@@ -62,8 +81,9 @@ pillars that deliver it:
    default route — e.g. full-tunnel WireGuard — does NOT break vmnet and needs no
    handling (measured); don't add default-route-based VPN gates. It never touches
    connection data, so **root stays out of the datapath**. It is installed on first use with a single admin prompt (no Developer ID ⇒ no
-   `SMAppService`; a manual `osascript`-authorized LaunchDaemon install that *also* writes
-   `/etc/resolver/velox.local`), and the host degrades gracefully (skip privileged ports / no
+   `SMAppService`; a manual `osascript`-authorized LaunchDaemon install — it does **not** write
+   `/etc/resolver/velox.local`: that file is optional and written or removed only through
+   `PortHelperManager.applyResolver`, i.e. the "Container DNS names" setting), and the host degrades gracefully (skip privileged ports / no
    named access) if the user declines. Keep it minimal: this is the *only* privileged component,
    nothing else may grow a daemon, and any new helper command must stay control-plane (route/port
    setup, never connection bytes). See `Sources/VeloxCore/Proxy/PortHelper.swift`.
@@ -345,8 +365,8 @@ connections stall and serialize on the VM queue.
   missed event or a daemon restart self-heals. Never trust event deltas alone.
 - Clock sync pushes on `NSWorkspace.didWake`. The **only** timers that remain are
   genuine *delays / corrections with no event source* — DHCP lease renewal, periodic
-  `fstrim`, the Resource-Saver idle countdown, clock drift re-push — never a status
-  poll. (Even the guest's named-access `nft` re-assert is event-driven — the dockerd
+  `fstrim`, the Resource-Saver idle countdown, clock drift re-push —
+  never a status poll. (Even the guest's named-access `nft` re-assert is event-driven — the dockerd
   supervisor signals it on respawn and a local `/events` network informer on endpoint
   changes — and container uptime in the GUI renders from per-transition lifecycle
   anchors via a visible-only minute-tick TimelineView, not a re-list.) If you find yourself
@@ -667,8 +687,10 @@ shown beside the engine. It stays lean only while these hold:
   rule. Signed-only features (USB passthrough, bridged networking) come from the entitlements
   the build actually got (`Entitlements`, checked at runtime), never a password prompt.
 - **Windows guests are out of scope** — VZ has no TPM and no Windows display driver.
-- **Not yet: `<vm>.vm.velox.local`.** Needs `NameDNSResponder` lifted out of `EngineRuntime` into
-  one shared owner (engine + `MachineController`) first — never a second responder (§10).
+- **`<vm>.vm.velox.local` rides the one `NameService`** (pillar #1): `MachineController` feeds the
+  registry's `.machines` map from the vmnet reservations/leases it already has — never a second
+  responder, port or resolver file (§10). VM names are served only while the app holds
+  `names.lock` (pillar #1's limitation: not while a `velox start` holds it).
 
 ## Build / run quick reference
 

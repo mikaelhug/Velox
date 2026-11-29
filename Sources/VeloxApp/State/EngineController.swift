@@ -344,6 +344,22 @@ final class EngineController {
             // the GUI vs 0.10 s in the CLI, the whole startup gap to OrbStack (2026-10-09 OrbStack run).
             Task.immediate { await self.start() }
         }
+        // The process's one name service, kept for the app's whole life, engine or not, so a
+        // stopped or napping engine answers `*.velox.local` with a fast NXDOMAIN. After the
+        // autostart's `Task.immediate` reached the VM start, so the boot isn't behind it. If a
+        // CLI `velox start` holds `names.lock`, `NameService` binds when that process lets go.
+        containerDNSSetting.value = config.containerDNSNames
+        if !isPreview {
+            observeContainerDNSSetting()
+            names.setStateHandler { [weak self] in
+                Task { @MainActor in await self?.refreshContainerDNSStatus() }
+            }
+            names.start()
+            // Reconcile the resolver file with the setting once at launch, so the status is
+            // right before any engine boots. Only with a current helper: no admin prompt here,
+            // and through `ResolverPlan` the steady state is a no-op.
+            if PortHelperState.isInstalled { applyContainerDNS() }
+        }
         if config.checkUpdatesOnStartup && !isPreview {
             scheduleStartupUpdateCheck(engineAutostarts: !needsOnboarding)
         }
@@ -356,7 +372,11 @@ final class EngineController {
         NotificationCenter.default.addObserver(
             forName: NSApplication.didBecomeActiveNotification, object: nil, queue: .main
         ) { [weak self] _ in
-            MainActor.assumeIsolated { self?.reloadWorkspaces() }
+            MainActor.assumeIsolated {
+                self?.reloadWorkspaces()
+                // Backstop for a `velox dns on|off` notification this process missed.
+                self?.reloadContainerDNSSetting(fromCLI: false)
+            }
         }
     }
 
@@ -475,6 +495,133 @@ final class EngineController {
         Updater.relaunch(staged)
         updateRelaunching = true
         NSApp.terminate(nil)
+    }
+
+    // MARK: - Container DNS names
+
+    /// The process's one `NameService` (registry + loopback responder). The engine runtime feeds
+    /// its `.engine` names, `MachineController` its `.machines` names.
+    @ObservationIgnored nonisolated let names = NameService.shared
+    /// `config.containerDNSNames` as the runtime reads it — off the main actor, at its probe.
+    @ObservationIgnored private nonisolated let containerDNSSetting = Locked(true)
+    /// The one porthelper client for the setting: its install is single-flight, so two quick
+    /// toggles share one admin prompt.
+    @ObservationIgnored private var dnsHelper = PortHelperManager()
+    @ObservationIgnored private var dnsApplyTask: Task<Void, Never>?
+    @ObservationIgnored private var dnsApplyGeneration = 0
+    /// `velox dns on|off` saved a new setting: re-read it. A push, never a poll (§8).
+    private func observeContainerDNSSetting() {
+        DistributedNotificationCenter.default().addObserver(
+            forName: NameService.settingNotification, object: nil, queue: .main) { [weak self] note in
+            let apply = !NameService.isAdoptOnly(note)
+            MainActor.assumeIsolated { self?.reloadContainerDNSSetting(fromCLI: true, apply: apply) }
+        }
+    }
+
+    /// Adopt a `velox dns on|off` made while this app was open, so neither the next engine
+    /// boot's probe nor this app's next save puts back what the CLI changed. The CLI's save is
+    /// the newer one (its notification follows its write), so it wins even over a Settings
+    /// change still in the debounce: `config` takes it now and that pending save writes it.
+    /// The activation backstop (`fromCLI == false`) defers to a pending save: disk is then
+    /// older than this app's own toggle.
+    /// The CLI's adopt-only post (`apply == false`, right after its save) only takes the value;
+    /// its second post, after its own apply, re-applies here even though the value is by then
+    /// already adopted — so that one never early-returns on "unchanged".
+    private func reloadContainerDNSSetting(fromCLI: Bool, apply: Bool = true) {
+        guard fromCLI || configSaveTask == nil else { return }
+        // Strict, not `VeloxConfig.load().containerDNSNames`: `load()` reads a corrupt
+        // config.json as `.default`, whose `true` would flip a user's "off" back on. An unreadable (or absent) file says nothing about the
+        // setting, so keep the in-app value.
+        let saved: Bool
+        do {
+            guard let disk = try VeloxConfig.loadStrict() else {
+                Log.warn("container DNS: \(Paths.config.path) is missing — keeping current setting")
+                return
+            }
+            saved = disk.containerDNSNames
+        } catch {
+            Log.warn("container DNS: can't read \(Paths.config.path) (\(error.localizedDescription))"
+                     + " — keeping current setting")
+            return
+        }
+        let changed = saved != config.containerDNSNames || saved != containerDNSSetting.value
+        if changed {
+            config.containerDNSNames = saved
+            containerDNSSetting.value = saved
+        }
+        guard fromCLI && apply else {
+            if changed { Task { await refreshContainerDNSStatus() } }
+            return
+        }
+        // The CLI changed it: carry it out here too. An engine start's `applyResolver` racing
+        // `velox dns off` may have re-written the file after the CLI removed it; the apply
+        // re-reads the file through `ResolverPlan`, so the steady state is a no-op. The CLI
+        // posts this only after its own apply, so a missing helper means the user just declined
+        // (or the CLI couldn't install it): adopt the setting without a second admin prompt.
+        if PortHelperState.isInstalled { applyContainerDNS() }
+        else { Task { await refreshContainerDNSStatus() } }
+    }
+
+    /// What Settings shows for "Container DNS names". Read on demand, never polled.
+    struct ContainerDNSStatus: Equatable {
+        var resolver: ResolverPlan.FileState = .absent
+        var responderBound = false
+        var applying = false
+        /// The last apply couldn't carry out the plan (helper declined or unreachable).
+        var failed = false
+        /// Another Velox process (a `velox start`) holds `names.lock` and answers instead.
+        var waiting = false
+    }
+    private(set) var containerDNS = ContainerDNSStatus()
+
+    /// Re-read the resolver file (off main) and the responder's bind.
+    func refreshContainerDNSStatus() async {
+        // Idempotent: binds, keeps waiting, or retries a bind that failed earlier.
+        if config.containerDNSNames { names.start() }
+        let state = await Task.detached(priority: .userInitiated) { ResolverPlan.fileState() }.value
+        var next = containerDNS
+        next.resolver = state
+        next.responderBound = names.isRunning
+        next.waiting = names.isWaiting
+        if next != containerDNS { containerDNS = next }
+    }
+
+    /// Settings' Install/Remove button: re-run the apply when the file doesn't match the setting.
+    /// A fresh helper client: an explicit click may offer the admin prompt a decline suppressed.
+    func retryContainerDNS() {
+        dnsHelper = PortHelperManager()
+        applyContainerDNS()
+    }
+
+    /// Carry the setting out: the same `applyResolver` path engine start and `velox dns` use.
+    /// Independent of the engine — the responder is the app's, so it applies stopped or idle.
+    private func applyContainerDNS() {
+        let enabled = config.containerDNSNames
+        containerDNSSetting.value = enabled
+        if enabled { names.start() }
+        let setting = containerDNSSetting
+        let previous = dnsApplyTask
+        dnsApplyGeneration += 1
+        let generation = dnsApplyGeneration
+        containerDNS.applying = true
+        let helper = dnsHelper
+        dnsApplyTask = Task { [weak self] in
+            await previous?.value
+            let ok = await Task.detached(priority: .userInitiated) {
+                // Read at its turn in the process-wide apply chain: the latest toggle wins.
+                await helper.applyResolver(enabled: { setting.value })
+            }.value
+            guard let self else { return }
+            if !ok {
+                Log.warn(enabled ? "named-access: couldn't write \(ResolverPlan.filePath)"
+                                 : "named-access: couldn't remove \(ResolverPlan.filePath)")
+            }
+            // A newer toggle is queued behind this one: let it report.
+            guard generation == self.dnsApplyGeneration else { return }
+            self.containerDNS.failed = !ok
+            self.containerDNS.applying = false
+            await self.refreshContainerDNSStatus()
+        }
     }
 
     /// Persist preferences to disk.
@@ -628,9 +775,17 @@ final class EngineController {
             // Engine is up: all the shared plumbing (Docker socket proxy, port
             // forwarders, events watcher, named access, clock sync, conduit pool) is
             // wired by EngineRuntime — the same code path as the `velox` CLI.
-            let runtime = EngineRuntime(manager: manager, publish: self.config.publishBind)
+            let dnsSetting = containerDNSSetting
+            let runtime = EngineRuntime(manager: manager, publish: self.config.publishBind,
+                                        names: names,
+                                        containerDNSNames: { dnsSetting.value })
             runtime.setPortIssueHandler { [portIssues] port, blocked in
                 Task { @MainActor in portIssues.set(port, blocked: blocked) }
+            }
+            // The probe may install the helper and write /etc/resolver/velox.local while the
+            // Machines pane or Settings is open: re-read the status then, not on a timer.
+            runtime.setResolverAppliedHandler { [weak self] in
+                Task { @MainActor in await self?.refreshContainerDNSStatus() }
             }
             try runtime.start(adopting: handoff)
             pendingHandoff = nil
@@ -1408,6 +1563,7 @@ final class EngineController {
         // every integer tick, and each `saveConfig` is a synchronous JSON encode + write.
         crashNotifier.enabled = config.notifyOnCrash
         if state.isRunning { startResourceSaver() }
+        if config.containerDNSNames != containerDNSSetting.value { applyContainerDNS() }
         scheduleSave()
     }
 
@@ -1438,6 +1594,7 @@ final class EngineController {
             try? await Task.sleep(for: .milliseconds(400))
             guard let self, !Task.isCancelled else { return }
             self.saveConfig()
+            self.configSaveTask = nil
             if let active = self.activeWorkspace {
                 try? WorkspaceStore.setDiskGiB(id: active.id, active.diskGiB)
             }

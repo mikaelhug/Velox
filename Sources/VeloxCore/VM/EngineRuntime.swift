@@ -3,7 +3,8 @@ import Foundation
 /// The engine plumbing both front ends (the `velox` CLI and the GUI's
 /// `EngineController`) wire identically around a started VM: the Docker-API unix-socket
 /// proxy, published-port forwarders (TCP + UDP, privileged ports via the porthelper),
-/// the events watcher feeding them, direct named access (DNS responder + host routes),
+/// the events watcher feeding them, direct named access (the `.engine` names in the shared
+/// `NameService` + host routes),
 /// clock sync, and the async VZNAT conduit-pool fast path.
 ///
 /// Exists so a fix to this critical path lands ONCE — the CLI and GUI previously
@@ -30,7 +31,11 @@ public final class EngineRuntime: @unchecked Sendable {
     private let udpForwarder: UDPForwarder
     private let endpoints: PublishedEndpoints
     private let namedRouter: NamedAccessRouter
-    private let nameDNS: NameDNSResponder
+    /// The process's one name service — NOT owned: it outlives this runtime (a napping engine
+    /// still answers NXDOMAIN), so `stop()` only clears the `.engine` names.
+    private let names: NameService
+    /// The "Container DNS names" setting, read when the resolver file is reconciled.
+    private let containerDNSNames: @Sendable () -> Bool
     private let watcher: DockerEventsWatcher
     private let clockSync: ClockSync
     private let forwardingGuard: ForwardingGuard
@@ -49,10 +54,24 @@ public final class EngineRuntime: @unchecked Sendable {
     /// The released listener until `EngineNap.stop` claims it. A `stop()` that finds it still
     /// here closes it and removes the path — it is the only owner left. Guarded by `lock`.
     private var releasedListener: Int32?
+    /// Fired once the boot probe's `applyResolver` has run (whatever its outcome): the probe may
+    /// have just installed the porthelper and written the resolver file, and the GUI's status
+    /// would otherwise stay stale until something else re-read it. Set before `start()`.
+    private var resolverAppliedHandler: (@Sendable () -> Void)?
     private let lock = NSLock()
 
-    public init(manager: VMManager, publish: PublishBind = .wildcard) {
+    /// - Parameters:
+    ///   - names: the process-wide name service the watcher feeds (`.engine` source).
+    ///   - containerDNSNames: whether `/etc/resolver/velox.local` should exist. Off ⇒ the
+    ///     resolver file is removed instead of written; routes and ports are unaffected.
+    ///     Defaults to the saved setting, read at the probe (so a CLI `velox start` honours a
+    ///     `velox dns off` — never a hard-coded `true`, which re-added the file on every boot).
+    public init(manager: VMManager, publish: PublishBind = .wildcard,
+                names: NameService = .shared,
+                containerDNSNames: @escaping @Sendable () -> Bool = { VeloxConfig.load().containerDNSNames }) {
         self.manager = manager
+        self.names = names
+        self.containerDNSNames = containerDNSNames
         let bridge = VsockBridge(manager: manager, activity: activity)
         self.bridge = bridge
         proxy = DockerSocketProxy(
@@ -75,20 +94,18 @@ public final class EngineRuntime: @unchecked Sendable {
         let udp = UDPForwarder(manager: manager, privilegedBinder: helper, publish: publish,
                                endpoints: endpoints)
         udpForwarder = udp
-        // Direct (named) container access: the watcher fills name→IP for the loopback
+        // Direct (named) container access: the watcher fills name→IP for the shared loopback
         // DNS responder and surfaces bridge subnets, which the router routes to the
         // guest via the porthelper. Gated on the one-time grant; inert if declined.
-        let registry = NameRegistry()
         let router = NamedAccessRouter(helper: helper)
         namedRouter = router
-        nameDNS = NameDNSResponder(registry: registry)   // fixed port — see NamedAccess.dnsPort
         watcher = DockerEventsWatcher(
             docker: docker,
             onPorts: helper.reconciler(
                 tcp: { fwd.reconcile($0) },
                 udp: { udp.reconcile($0) }),
             endpoints: endpoints,
-            names: registry,
+            names: names.registry,
             onSubnets: { router.update(subnets: $0) })
         clockSync = ClockSync(manager: manager)
         // Some VPN clients zero net.inet.ip.forwarding on connect, which kills the
@@ -116,16 +133,8 @@ public final class EngineRuntime: @unchecked Sendable {
             FDIO.setSocketBuffers(client)
             bridge.bridge(localFd: client, toGuestPort: VsockPort.docker)
         }
-        // Loopback-only; named access is off without it. Don't swallow the error: a fast
-        // restart can still find the previous responder's UDP port bound (its `stop()` is
-        // async), and silently losing `<name>.velox.local` for the whole session with no log
-        // line is precisely the kind of failure that costs an hour to diagnose.
-        do {
-            try nameDNS.start()
-        } catch {
-            Log.warn("named-access DNS responder failed to start: \(error.localizedDescription)"
-                     + " — <name>.velox.local is unavailable this session")
-        }
+        // The responder itself is the front end's: started once (`NameService.start()`, the
+        // `names.lock` holder serves) and kept for the process's life, not per boot.
         watcher.start()       // event-driven -p port forwarding + name registry
         clockSync.start()     // keep the guest clock aligned across host sleep
         // Re-assert the named-access routes on every network path change too: the same VPN
@@ -166,25 +175,25 @@ public final class EngineRuntime: @unchecked Sendable {
             let installed = await self.portHelper.ensureInstalled()
             guard installed, !self.isStopped else { return }
             self.namedRouter.refresh()
-            // Publish the resolver entry, but ONLY if it isn't already correct. The port is
-            // stable, so in the steady state this is a no-op — and it must stay one:
-            // rewriting the file makes mDNSResponder re-read the domain's config, and a
-            // lookup that fails across that window is cached as NXDOMAIN and never retried.
-            let dnsPort = self.nameDNS.boundPort
-            if dnsPort != 0, !Self.resolverFileMatches(port: dnsPort),
-               !self.portHelper.setResolver(port: dnsPort) {
-                Log.warn("named-access: could not publish /etc/resolver/\(NamedAccess.domain) "
-                         + "→ 127.0.0.1:\(dnsPort); <name>.\(NamedAccess.domain) will not resolve")
+            // Publish the resolver entry (or, with "Container DNS names" off, withdraw it), but
+            // ONLY if it isn't already right. The port is stable, so in the steady state this is
+            // a no-op — and it must stay one: rewriting the file makes mDNSResponder re-read the
+            // domain's config, and a lookup that fails across that window is cached as NXDOMAIN
+            // and never retried.
+            // One path for engine start, Settings and `velox dns` (§10): the porthelper's
+            // `applyResolver`, which decides from the file as it is (`ResolverPlan`).
+            // The setting is read when this apply's turn comes in the process-wide chain, so a
+            // Settings toggle made meanwhile is never undone by this probe.
+            let setting = self.containerDNSNames
+            if !(await self.portHelper.applyResolver(enabled: setting)) {
+                Log.warn(setting()
+                    ? "named-access: could not publish \(ResolverPlan.filePath); "
+                      + "<name>.\(NamedAccess.domain) will not resolve"
+                    : "named-access: could not remove \(ResolverPlan.filePath)")
             }
+            self.resolverAppliedHandler?()
         }
         adoptProbeTask(probe)
-    }
-
-    /// True when `/etc/resolver/<domain>` already names this port, so we can skip a rewrite.
-    private static func resolverFileMatches(port: UInt16) -> Bool {
-        guard let text = try? String(contentsOfFile: "/etc/resolver/\(NamedAccess.domain)",
-                                     encoding: .utf8) else { return false }
-        return text.contains("port \(port)") && text.contains("nameserver 127.0.0.1")
     }
 
     /// Idle stop, step 1: stop accepting on the Docker socket, and give it up — still bound and
@@ -274,8 +283,10 @@ public final class EngineRuntime: @unchecked Sendable {
         probe?.cancel()
         forwardingGuard.stop()
         watcher.stop()
+        // The responder stays bound (it is the process's, not this engine's): drop only the
+        // container names, so `<name>.velox.local` is a fast NXDOMAIN while the engine is down.
+        names.registry.clear(.engine)
         fileEvents?.stop()
-        nameDNS.stop()
         namedRouter.stop(wait: waitForTeardown)  // remove host routes so none dangle once the VM is gone
         forwarder.stopAll()
         pool?.stop()
@@ -318,6 +329,12 @@ public final class EngineRuntime: @unchecked Sendable {
     /// (CLAUDE.md §8). Bounded so a broken guest can't hang the caller.
     public func waitUntilDockerReady(timeout: Duration) async -> Bool {
         await watcher.waitUntilReady(timeout: timeout)
+    }
+
+    /// Learn when the boot probe has applied the resolver entry (and possibly installed the
+    /// porthelper) — the event a status display re-reads on (§8). Call before `start()`.
+    public func setResolverAppliedHandler(_ handler: @escaping @Sendable () -> Void) {
+        resolverAppliedHandler = handler
     }
 
     /// Surface published-port bind failures (port, blocked?) — the GUI badges the

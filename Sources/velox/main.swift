@@ -23,6 +23,8 @@ func printUsage() {
       velox status    Show host/environment info
       velox workspace Manage workspaces (see below)
       velox vm        List and open virtual machines (see below)
+      velox dns status|on|off
+                      Container DNS names (<name>.velox.local): show, enable, disable
       velox version   Show Velox and component versions
       velox update    Check GitHub for a newer Velox (--apply to install)
       velox help      Show this help
@@ -43,6 +45,12 @@ func printUsage() {
     Virtual machines — macOS and Linux VMs run by the Velox app:
       velox vm ls                            List VMs and their state
       velox vm open <name|id>                Open a VM's window in the Velox app
+
+    Container DNS names — <name>.velox.local resolves to a container's own IP through
+    /etc/resolver/velox.local. `velox dns off` removes that file (and nothing else);
+    `velox dns on` restores it (one admin prompt if the helper isn't installed yet).
+    Using Cloudflare WARP? Connect WARP before Velox (or use its Traffic-only mode) and
+    keep 172.16.0.0/12 and 192.168.0.0/16 excluded in WARP's Split Tunnels.
 
     Velox is a standard Docker engine on a unix socket. Reach it with the plain
     `docker` CLI via the `velox` Docker context (created on start):
@@ -95,6 +103,10 @@ func runStart(bind: BindMode, workspaceName: String?) -> Never {
         // Refuse to boot a second engine (the app or another `velox start`): two would
         // attach the same data.img read-write and corrupt it. Held for the whole process.
         try InstanceLock.acquireForProcess(at: Paths.engineLock)
+        // Container DNS names: serve the one responder port for the whole process (a napping
+        // engine then answers NXDOMAIN fast), or — when the app holds `names.lock` — wait for it
+        // in the background. The lock and sockets die with the process; no hand-back.
+        NameService.shared.start()
 
         // `--workspace` sets the active one persistently rather than booting it just for
         // this run: a one-shot would leave the GUI's sidebar showing a different workspace
@@ -399,8 +411,29 @@ func runMachines(_ args: [String]) -> Never {
             let running = runningMachineBundles()
             let names = listings.map { $0.spec?.name ?? "—" }
             let width = max(4, names.map(\.count).max() ?? 4)
+            // `<vm>.vm.velox.local`, only when the resolver names our responder and the app is
+            // running: VM names are served only by the app's `names.lock` holder (§14), never by
+            // a `velox start`. The CLI can't see who holds the lock, so the footnote says so.
+            // Ranked over every listing (as the app publishes), shown only where a NIC can
+            // ever be published (`MachineDNSName.canPublish`).
+            var hosts: [String: String] = [:]
+            if VeloxConfig.load().containerDNSNames
+                && ResolverPlan.fileState() == .matches && Updater.appIsRunning() {
+                let all = MachineDNSName.hostnames(listings.compactMap { l in l.spec.map { (l.id, $0.name) } })
+                var networks: [MachineNetwork]?
+                for l in listings {
+                    guard let nic = l.spec?.network, let host = all[l.id.lowercased()],
+                          MachineDNSName.canPublish(nic, networks: {
+                              if networks == nil { networks = (try? MachineNetworkStore.load())?.networks ?? [] }
+                              return networks!
+                          }()) else { continue }
+                    hosts[l.id.lowercased()] = host
+                }
+            }
+            let dnsWidth = hosts.isEmpty ? 0 : max(3, hosts.values.map(\.count).max() ?? 3)
+            let dnsHeader = hosts.isEmpty ? "" : "\(pad("DNS", dnsWidth))  "
             print("\(pad("ID", 8))  \(pad("NAME", width))  \(pad("OS", 5))  "
-                  + "\(pad("STATE", 10))  CPU  \(pad("MEMORY", 7))  PATH")
+                  + "\(pad("STATE", 10))  CPU  \(pad("MEMORY", 7))  \(dnsHeader)PATH")
             for (listing, name) in zip(listings, names) {
                 let spec = listing.spec
                 let os = spec?.guest.displayName ?? "—"
@@ -409,7 +442,13 @@ func runMachines(_ args: [String]) -> Never {
                 let path = (listing.entry.path as NSString).abbreviatingWithTildeInPath
                 print("\(pad(listing.id, 8))  \(pad(name, width))  \(pad(os, 5))  "
                       + "\(pad(machineState(listing, running: running), 10))  "
-                      + "\(pad(cpu, 3))  \(pad(mem, 7))  \(path)")
+                      + "\(pad(cpu, 3))  \(pad(mem, 7))  "
+                      + (hosts.isEmpty ? "" : "\(pad(hosts[listing.id.lowercased()] ?? "—", dnsWidth))  ")
+                      + path)
+            }
+            if !hosts.isEmpty {
+                print("DNS names resolve while the Velox app serves *.\(NamedAccess.domain) "
+                      + "(not while a `velox start` does).")
             }
 
         case "open":
@@ -438,6 +477,127 @@ func runMachines(_ args: [String]) -> Never {
         exit(0)
     } catch {
         Log.error("\(error)")
+        exit(1)
+    }
+}
+
+// MARK: - Container DNS names
+
+/// Whether something answers DNS on the fixed named-access port: one `velox.local` SOA query
+/// over loopback UDP, 300 ms. Read-only — a snapshot for `velox dns status`, never a watch (§8).
+func dnsResponderAnswers(port: UInt16 = NamedAccess.dnsPort) -> Bool {
+    let s = socket(AF_INET, SOCK_DGRAM, 0)
+    guard s >= 0 else { return false }
+    defer { close(s) }
+    var tv = timeval(tv_sec: 0, tv_usec: 300_000)
+    setsockopt(s, SOL_SOCKET, SO_RCVTIMEO, &tv, socklen_t(MemoryLayout<timeval>.size))
+    var addr = sockaddr_in()
+    addr.sin_family = sa_family_t(AF_INET)
+    addr.sin_port = port.bigEndian
+    addr.sin_addr.s_addr = inet_addr("127.0.0.1")
+    let query = NameDNSResponder.query(name: NamedAccess.domain, qtype: 6, id: 0x5645) // SOA
+    let sent = withUnsafePointer(to: &addr) { p in
+        p.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+            sendto(s, query, query.count, 0, $0, socklen_t(MemoryLayout<sockaddr_in>.size))
+        }
+    }
+    guard sent == query.count else { return false }
+    var reply = [UInt8](repeating: 0, count: 512)
+    let n = recv(s, &reply, reply.count, 0)
+    return n >= 12 && reply[0] == 0x56 && reply[1] == 0x45
+}
+
+/// Persist the setting, then carry it out through the same path the engine and Settings use
+/// (`PortHelperManager.applyResolver`). Blocking: the CLI has nothing else to do meanwhile.
+func applyContainerDNS(_ enabled: Bool) -> Bool {
+    let done = DispatchSemaphore(value: 0)
+    let ok = Locked(false)
+    Task.detached {
+        ok.value = await PortHelperManager().applyResolver(enabled: enabled)
+        done.signal()
+    }
+    done.wait()
+    return ok.value
+}
+
+func runDNS(_ args: [String]) -> Never {
+    do {
+        switch args.first {
+        case "status", .none:
+            let prefs = VeloxConfig.load()
+            let file: String
+            switch ResolverPlan.fileState() {
+            case .matches: file = "installed (127.0.0.1:\(NamedAccess.dnsPort))"
+            case .stale: file = "present, points elsewhere"
+            case .absent: file = "absent"
+            }
+            print("Container DNS names  \(prefs.containerDNSNames ? "on" : "off")")
+            print("Resolver file        \(file)  \(ResolverPlan.filePath)")
+            print("Responder            \(dnsResponderAnswers() ? "answering" : "not answering")"
+                  + " on 127.0.0.1:\(NamedAccess.dnsPort)")
+            print("Helper               \(PortHelperState.isInstalled ? "installed" : "not installed")")
+            switch ResolverPlan.current(enabled: prefs.containerDNSNames) {
+            case .none: break
+            case .write: print("Run `velox dns on` to restore the resolver file.")
+            case .remove: print("Run `velox dns off` to remove the resolver file.")
+            }
+
+        case "on", "enable":
+            var prefs = try loadConfigForDNSWrite()
+            prefs.containerDNSNames = true
+            try prefs.save()
+            // An open app adopts the value at once, so its next config save keeps it (the
+            // apply below can wait seconds on an admin prompt) ...
+            NameService.postSettingChanged(adoptOnly: true)
+            // ... and re-applies only once this apply has finished, success or not: before
+            // then it would race a second install/admin prompt (the apply chain is
+            // per-process). After it, the app's plan is `.none`.
+            let applied = applyContainerDNS(true)
+            NameService.postSettingChanged()   // an open app re-applies
+            guard applied else {
+                Log.error("couldn't write \(ResolverPlan.filePath) (helper not installed or "
+                          + "declined). The setting is saved; Velox retries on next start.")
+                exit(1)
+            }
+            print("Container DNS names on: *.\(NamedAccess.domain) resolves via Velox.")
+
+        case "off", "disable":
+            var prefs = try loadConfigForDNSWrite()
+            prefs.containerDNSNames = false
+            try prefs.save()
+            NameService.postSettingChanged(adoptOnly: true)   // see `on`
+            let applied = applyContainerDNS(false)   // before the re-apply notification
+            NameService.postSettingChanged()   // an open app re-applies
+            guard applied else {
+                Log.error("couldn't remove \(ResolverPlan.filePath) (helper not reachable). "
+                          + "The setting is saved.")
+                exit(1)
+            }
+            print("Container DNS names off: \(ResolverPlan.filePath) removed.")
+
+        default:
+            Log.error("unknown dns command: \(args[0])")
+            printUsage()
+            exit(2)
+        }
+        exit(0)
+    } catch {
+        Log.error("\(error)")
+        exit(1)
+    }
+}
+
+/// The config `velox dns on|off` read-modify-writes, or exit(1) without saving.
+///
+/// `VeloxConfig.load()` turns an undecodable file into `.default`, so a save through it would
+/// write every default back — CPU/RAM, file shares, `publishHostIP`, and the §11
+/// `dataDirectory`/`diskGiB` mirrors. Refuse instead; an absent file is a genuine first run.
+func loadConfigForDNSWrite() throws -> VeloxConfig {
+    do {
+        return try VeloxConfig.loadStrict() ?? .default
+    } catch {
+        Log.error("\(Paths.config.path) exists but can't be read (\(error.localizedDescription)). "
+                  + "Not saving, so your other settings are kept. Fix or remove the file and retry.")
         exit(1)
     }
 }
@@ -472,6 +632,8 @@ case "workspace", "workspaces", "ws":
     runWorkspace(Array(arguments.dropFirst()))
 case "vm", "vms", "machine", "machines":
     runMachines(Array(arguments.dropFirst()))
+case "dns":
+    runDNS(Array(arguments.dropFirst()))
 case "version", "--version", "-v":
     runVersion()
 case "update":

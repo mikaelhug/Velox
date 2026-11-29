@@ -46,6 +46,14 @@ final class MachineController {
     /// gone: the process match never resolves a path on main.
     @ObservationIgnored private var sessionPaths: [String: String] = [:]
     @ObservationIgnored private var leaseWatcher: DHCPLeaseWatcher?
+    /// The watcher's last delivery: it delivers the file only when it changes, so a NAT VM that
+    /// starts while the watcher is already armed (a resumed guest sends no DHCP) is handed this.
+    @ObservationIgnored private var lastLeases: [DHCPLease]?
+    /// `networks.json`, read off main with each list read and on a VM start or stop (a vmnet
+    /// boot makes its reservation). `dnsHostname` reads this copy: it runs on every render.
+    /// An unreadable manifest reads as no networks — no vmnet VM is publishable then.
+    private var networks: [MachineNetwork] = []
+    @ObservationIgnored private var networksToken = 0
 
     init(engine: EngineController) {
         self.engine = engine
@@ -88,16 +96,19 @@ final class MachineController {
     private func readList() async {
         let refreshAll = refreshAllFacts
         refreshAllFacts = false
-        let result: Result<([MachineListing], Set<String>), Error> = await Task.detached(priority: .userInitiated) {
+        networksToken += 1
+        let token = networksToken
+        let result: Result<([MachineListing], Set<String>, [MachineNetwork]), Error> = await Task.detached(priority: .userInitiated) {
             do {
                 let found = MachineStore.listings(try MachineStore.load())
                 let saved = Set(found.lazy.filter { $0.spec != nil && $0.bundle.hasSavedState }.map(\.id))
-                return .success((found, saved))
+                return .success((found, saved, Self.readNetworks()))
             } catch { return .failure(error) }
         }.value
         switch result {
-        case .success(let (found, saved)):
+        case .success(let (found, saved, networks)):
             manifestError = nil
+            if token == networksToken { adoptNetworks(networks) }
             if saved != savedStates { savedStates = saved }
             adopt(found, refreshingAll: refreshAll)
         case .failure(let error):
@@ -130,6 +141,7 @@ final class MachineController {
             if let spec = listing.spec { session.update(bundle: listing.bundle, spec: spec) }
             else { session.refreshBundleFacts() }
         }
+        publishMachineNames()   // a rename moves `<vm>.vm.velox.local`
     }
 
     func listing(_ id: String) -> MachineListing? {
@@ -205,7 +217,11 @@ final class MachineController {
         // Own VM start: its XPC pid is new. Only while stats are shown: the sampler
         // re-discovers when it becomes active.
         if sampler.isActive { sampler.discover() }
-        if session.spec.network.mode == .nat { armLeaseWatcher() }
+        if session.spec.network.mode == .nat {
+            if leaseWatcher != nil, let leases = lastLeases { session.leasesChanged(leases) }
+            armLeaseWatcher()
+        } else if session.spec.network.mode == .vmnet { refreshNetworks() }
+        publishMachineNames()   // a vmnet reservation is known from the boot
     }
 
     func sessionDidStop(_ session: MachineSession) {
@@ -213,7 +229,29 @@ final class MachineController {
         if !sessionTable.values.contains(where: { $0.isLive && $0.spec.network.mode == .nat }) {
             leaseWatcher?.cancel()
             leaseWatcher = nil
+            lastLeases = nil
         }
+        if session.spec.network.mode == .vmnet { refreshNetworks() }
+        publishMachineNames()
+    }
+
+    /// Re-read `networks.json` off main; the newest read wins.
+    private func refreshNetworks() {
+        networksToken += 1
+        let token = networksToken
+        Task { [weak self] in
+            let found = await Task.detached(priority: .userInitiated) { Self.readNetworks() }.value
+            guard let self, token == self.networksToken else { return }
+            self.adoptNetworks(found)
+        }
+    }
+
+    nonisolated private static func readNetworks() -> [MachineNetwork] {
+        (try? MachineNetworkStore.load())?.networks ?? []
+    }
+
+    private func adoptNetworks(_ found: [MachineNetwork]) {
+        if found != networks { networks = found }
     }
 
     private func recount() {
@@ -242,7 +280,59 @@ final class MachineController {
     }
 
     private func leasesChanged(_ leases: [DHCPLease]) {
+        guard leaseWatcher != nil else { return }   // a delivery queued before the cancel
+        lastLeases = leases
         for session in sessionTable.values where session.isLive { session.leasesChanged(leases) }
+        publishMachineNames()
+    }
+
+    // MARK: - Named access (`<vm>.vm.velox.local`)
+
+    /// Replace the name service's `.machines` map from what the sessions already know — the
+    /// vmnet reservation or this run's lease. Called on the events that change it (start, stop,
+    /// lease file change, list change); never on a timer (§8). One registry, one responder: the
+    /// app's `NameService` (§10). Only live addresses: a previous boot's lease may be reused.
+    /// Each VM answers by its name as a DNS label and by its id (`<id>.vm.velox.local`).
+    private func publishMachineNames() {
+        var addresses: [String: in_addr_t] = [:]
+        for session in sessionTable.values {
+            // Only a boot that returned: before it, no address is this run's (`leasesChanged`).
+            guard session.startedAt != nil, let address = session.address, address.isLive,
+                  IPv4Address(address.ip) != nil else { continue }
+            addresses[session.id.lowercased()] = inet_addr(address.ip)
+        }
+        // The same ranking `dnsHostname` shows, so a shown name resolves to that VM.
+        let machines = listedMachines()
+        let listed = Set(machines.map { $0.id.lowercased() })
+        let unlisted = sessionTable.values
+            .filter { !listed.contains($0.id.lowercased()) }
+            .sorted { $0.id < $1.id }
+            .map { (id: $0.id, name: $0.name) }
+        let map = MachineDNSName.publishedMap(machines: machines, addresses: addresses, unlisted: unlisted)
+        guard map != publishedMachineNames else { return }
+        publishedMachineNames = map
+        engine.names.registry.update(map, source: .machines)
+    }
+
+    @ObservationIgnored private var publishedMachineNames: [String: in_addr_t] = [:]
+
+    /// `<vm>.vm.velox.local` for a listed VM, as `MachineDNSName` resolves a shared label.
+    /// Nil for a NIC that can never be published (`MachineDNSName.canPublish`).
+    /// Nil unless the resolver file names our responder AND this process serves the port: while
+    /// a `velox start` holds `names.lock` its registry answers, and VM names NXDOMAIN (§14).
+    func dnsHostname(_ id: String) -> String? {
+        guard engine.config.containerDNSNames, engine.containerDNS.resolver == .matches,
+              engine.containerDNS.responderBound else { return nil }
+        let key = id.lowercased()
+        guard let nic = listings.first(where: { $0.id.lowercased() == key })?.spec?.network,
+              MachineDNSName.canPublish(nic, networks: networks)
+        else { return nil }
+        return MachineDNSName.hostnames(listedMachines())[key]
+    }
+
+    /// Listed VMs in display order, as `MachineDNSName` ranks them.
+    private func listedMachines() -> [(id: String, name: String)] {
+        listings.compactMap { l in l.spec.map { (id: l.id, name: $0.name) } }
     }
 
     // MARK: - Actions

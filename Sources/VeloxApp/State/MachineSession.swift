@@ -717,9 +717,11 @@ final class MachineSession: Identifiable {
 
     // MARK: - Lease
 
-    /// The lease file changed (`MachineController`'s one watcher).
+    /// The lease file changed (`MachineController`'s one watcher). Ignored until the boot
+    /// returns (`startedAt`, set with this run's `leaseBaseline`): before that a nil baseline
+    /// would call the previous run's lease live. `sessionDidStart` re-evaluates it then.
     func leasesChanged(_ leases: [DHCPLease]) {
-        guard isLive, spec.network.mode == .nat,
+        guard isLive, startedAt != nil, spec.network.mode == .nat,
               let mac = DHCPLeases.parseMAC(spec.network.macAddress) else { return }
         let status = DHCPLeases.status(for: mac, in: leases, baseline: leaseBaseline)
         if status != lease { lease = status }

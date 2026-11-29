@@ -102,6 +102,8 @@ struct MachinesView: View {
             .persistTableLayout(tableLayout, "machines1")
             .retaining(machines.sampler)
             .task { await machines.loadIfNeeded() }
+            // The resolver file decides whether `<vm>.vm.velox.local` is shown: read once here.
+            .task { await engine.refreshContainerDNSStatus() }
     }
 
     /// The table keeps its full height; with no VMs the empty state sits under its rows.
@@ -449,6 +451,7 @@ private struct MachineNameCell: View {
                 .frame(width: 18)
             VStack(alignment: .leading, spacing: 1) {
                 Text(title).lineLimit(1)
+                    .help(dnsHostname ?? "")
                 if let subtitle {
                     Text(subtitle).font(.caption).foregroundStyle(.secondary).lineLimit(1)
                 }
@@ -473,6 +476,12 @@ private struct MachineNameCell: View {
         case .app(let key):
             return machines.foreignMachine(key)?.name ?? "VM"
         }
+    }
+
+    /// `<vm>.vm.velox.local`, local VMs only.
+    private var dnsHostname: String? {
+        if case .vm(let id) = row { return machines.dnsHostname(id) }
+        return nil
     }
 
     private var subtitle: String? {
@@ -688,6 +697,11 @@ private struct MachineInspector: View {
                     LabeledContent("Connection") { MachineConnectionLabel(network: spec.network) }
                     LabeledContent("MAC Address") {
                         Text(spec.network.macAddress).monospaced().textSelection(.enabled)
+                    }
+                    if let host = machines.dnsHostname(id) {
+                        LabeledContent("DNS Name") {
+                            Text(host).monospaced().textSelection(.enabled)
+                        }
                     }
                     LabeledContent("IP Address") {
                         let address = session?.address

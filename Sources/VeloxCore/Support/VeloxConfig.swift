@@ -47,7 +47,7 @@ public struct VeloxConfig: Codable, Sendable, Equatable {
     ///
     /// Deliberately NOT in `bootSignature` — a relocation restarts the engine itself.
     public var dataDirectory: String?
-    /// Settings → Virtual Machines → When quitting: what an ordinary ⌘Q does to running VMs
+    /// Settings → General → Virtual Machines → When quitting: what an ordinary ⌘Q does to running VMs
     /// (`QuitPlan`). Default keep running, with Velox in the menu bar. Applies live — never in
     /// `bootSignature` (it has nothing to do with the engine). An unknown value from a newer
     /// Velox reads as the default (`QuitPlan.Policy` decodes tolerantly).
@@ -56,6 +56,13 @@ public struct VeloxConfig: Codable, Sendable, Equatable {
     /// sheet starts — each bundle's real location is its row in `machines.json`. Not in
     /// `bootSignature`.
     public var machineFolder: String?
+    /// Settings → General → Network → Container DNS names: whether `/etc/resolver/velox.local` routes
+    /// `*.velox.local` to Velox's loopback responder. Default on. Off removes the resolver file
+    /// (the porthelper's `resolver 0`) and nothing else — host routes, published ports, the
+    /// forwarding guard and VMs are untouched. Some VPN clients (Cloudflare WARP) take over
+    /// `.local` resolution; turning this off keeps Velox out of their way. Applies live
+    /// (`ResolverPlan`), so it is not in `bootSignature`.
+    public var containerDNSNames: Bool
 
     public init(cpuCount: Int, memoryGiB: Int, diskGiB: Int, swapGiB: Int, fileShares: [String],
                 launchAtLogin: Bool,
@@ -65,7 +72,8 @@ public struct VeloxConfig: Codable, Sendable, Equatable {
                 publishHostIP: String = "0.0.0.0",
                 dataDirectory: String? = nil,
                 machineQuitPolicy: QuitPlan.Policy = .default,
-                machineFolder: String? = nil) {
+                machineFolder: String? = nil,
+                containerDNSNames: Bool = true) {
         self.cpuCount = cpuCount; self.memoryGiB = memoryGiB; self.diskGiB = diskGiB
         self.swapGiB = swapGiB
         self.fileShares = fileShares; self.launchAtLogin = launchAtLogin
@@ -79,6 +87,7 @@ public struct VeloxConfig: Codable, Sendable, Equatable {
         self.dataDirectory = dataDirectory
         self.machineQuitPolicy = machineQuitPolicy
         self.machineFolder = machineFolder
+        self.containerDNSNames = containerDNSNames
     }
 
     public static var `default`: VeloxConfig {
@@ -119,6 +128,8 @@ public struct VeloxConfig: Codable, Sendable, Equatable {
             .flatMap { $0 } ?? d.machineQuitPolicy
         machineFolder = (try? c.decodeIfPresent(String.self, forKey: .machineFolder))
             .flatMap { $0 }.flatMap { $0.hasPrefix("/") ? $0 : nil } ?? d.machineFolder
+        containerDNSNames = (try? c.decodeIfPresent(Bool.self, forKey: .containerDNSNames))
+            .flatMap { $0 } ?? d.containerDNSNames
     }
 
     // MARK: - Derived

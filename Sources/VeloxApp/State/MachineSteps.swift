@@ -400,7 +400,9 @@ enum MachineSteps {
         let notice: String?
         /// vmnet reservation (S9: reserved IPs come from the config, not the lease file).
         let reservedIP: String?
-        /// The lease expiry recorded before boot (`DHCPLeases.status`).
+        /// The lease expiry recorded before a cold boot (`DHCPLeases.status`). After a resume,
+        /// the resume time: the guest still holds the lease it was saved with, live only while
+        /// unexpired (a long suspend lets bootpd hand that IP to another VM).
         let leaseBaseline: Double?
         /// `console.log` size before boot: where this run's console output starts.
         let consoleOffset: off_t
@@ -519,7 +521,10 @@ enum MachineSteps {
                                saveRestoreBlocker: link.saveRestoreBlocker,
                                restored: restored, media: media,
                                notice: notice,
-                               reservedIP: acquired?.reservedIP, leaseBaseline: baseline,
+                               // A resumed guest keeps the lease it held when saved: that
+                               // entry is this run's only while it has not expired.
+                               reservedIP: acquired?.reservedIP,
+                               leaseBaseline: restored ? Date().timeIntervalSince1970 : baseline,
                                consoleOffset: consoleOffset)
         } catch {
             // A failure after `forceStop` (abandoned start, failed resume, failed discard) may

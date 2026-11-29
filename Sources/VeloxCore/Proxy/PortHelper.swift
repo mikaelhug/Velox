@@ -34,7 +34,6 @@ public protocol PrivilegedPortBinder: AnyObject, Sendable {
 
 public final class PortHelperManager: PrivilegedPortBinder, @unchecked Sendable {
     private let lock = NSLock()
-    private var installTask: Task<Bool, Never>?
     /// Set once the user dismisses the auth prompt — so a published <1024 port doesn't
     /// re-prompt on every subsequent Docker event this session.
     private var declined = false
@@ -114,6 +113,55 @@ public final class PortHelperManager: PrivilegedPortBinder, @unchecked Sendable 
         PortHelperClient.setResolver(port: port)
     }
 
+    /// Bring `/etc/resolver/<domain>` in line with the "Container DNS names" setting
+    /// (`VeloxConfig.containerDNSNames`). The one path for the engine start, Settings and
+    /// `velox dns on|off`: the plan (`ResolverPlan`, `NameService.swift`) is decided from the file as it is,
+    /// so the steady state is a no-op — a rewrite would make mDNSResponder re-read the domain and
+    /// negative-cache a lookup caught in the changeover (see `NamedAccess.dnsPort`).
+    ///
+    /// Writing installs the helper on demand (the one-time grant). Removing never prompts unless
+    /// the running helper can't be reached: a file that exists was written by a helper.
+    /// Returns false when the plan could not be carried out.
+    @discardableResult
+    public func applyResolver(enabled: Bool, port: UInt16 = NamedAccess.dnsPort) async -> Bool {
+        await applyResolver(enabled: { enabled }, port: port)
+    }
+
+    /// The same, reading the setting only once this apply's turn comes. Every apply in the
+    /// process — the engine-start probe and Settings, each through its own manager — runs
+    /// one at a time, in call order, so a probe that decided "on" can never land its write
+    /// after a later "off" already removed the file: the last apply reads the last setting.
+    public func applyResolver(enabled: @escaping @Sendable () -> Bool,
+                              port: UInt16 = NamedAccess.dnsPort) async -> Bool {
+        let run: Task<Bool, Never> = Self.resolverApplies.withLock { tail in
+            let previous = tail
+            let apply = Task { [self] in
+                await previous?.value
+                return await applyResolverNow(enabled: enabled(), port: port)
+            }
+            tail = Task { _ = await apply.value }
+            return apply
+        }
+        return await run.value
+    }
+
+    /// The tail of the process-wide resolver-apply chain (see `applyResolver(enabled:)`).
+    private static let resolverApplies = Locked<Task<Void, Never>?>(nil)
+
+    private func applyResolverNow(enabled: Bool, port: UInt16) async -> Bool {
+        switch ResolverPlan.current(enabled: enabled, port: port) {
+        case .none:
+            return true
+        case .write:
+            guard await ensureInstalled() else { return false }
+            return setResolver(port: port)
+        case .remove:
+            if setResolver(port: 0) { return true }
+            guard await ensureInstalled() else { return false }
+            return setResolver(port: 0)
+        }
+    }
+
     /// Switch `net.inet.ip.forwarding` back on via the helper (restore-only — the
     /// helper cannot turn it off). It's the kernel switch Apple's vmnet NAT (the whole
     /// container datapath) rides on; some VPN clients zero it on connect. Best-effort;
@@ -124,32 +172,46 @@ public final class PortHelperManager: PrivilegedPortBinder, @unchecked Sendable 
     }
 
     /// Ensure the helper is installed and running, prompting for admin authorization
-    /// once if needed. Single-flight; never re-prompts after a decline.
+    /// once if needed. Single-flight across the whole process (see `installInFlight`);
+    /// never re-prompts after this manager saw a decline.
     public func ensureInstalled() async -> Bool {
         if PortHelperInstaller.isInstalledAndCurrent() { return true }
         guard let task = claimInstallTask() else { return false }
-        return await task.value
+        let ok = await task.value
+        if !ok { markDeclined() }
+        return ok
     }
 
-    /// The in-flight (or freshly started) install task, or nil if the user already
-    /// declined this session. Synchronous, so the lock is never held across an await.
+    private func markDeclined() {
+        lock.lock(); declined = true; lock.unlock()
+    }
+
+    /// The process-wide in-flight install. A process holds several managers (the engine
+    /// runtime's, the app's DNS one, the fresh one an explicit retry makes); a per-instance
+    /// slot let each open its own `osascript` admin prompt at once, breaking the single
+    /// prompt. Every manager joins this one task; `declined` stays per instance so an
+    /// explicit retry through a new manager can still re-prompt after a decline.
+    private static let installInFlight = Locked<Task<Bool, Never>?>(nil)
+
+    /// The in-flight (or freshly started) install task, or nil if this manager already
+    /// saw a decline. Synchronous, so no lock is ever held across an await.
     private func claimInstallTask() -> Task<Bool, Never>? {
-        lock.lock(); defer { lock.unlock() }
-        if declined { return nil }
-        if let existing = installTask { return existing }
-        let task = Task<Bool, Never> { [weak self] in
-            let ok = await PortHelperInstaller.install()
-            self?.finishInstall(ok: ok)
-            return ok
+        lock.lock()
+        let wasDeclined = declined
+        lock.unlock()
+        if wasDeclined { return nil }
+        return Self.installInFlight.withLock { slot in
+            if let existing = slot { return existing }
+            let task = Task<Bool, Never> {
+                let ok = await PortHelperInstaller.install()
+                // Blocks until the claimant below has stored this task, so the slot is
+                // never cleared before it is set.
+                Self.installInFlight.value = nil
+                return ok
+            }
+            slot = task
+            return task
         }
-        installTask = task
-        return task
-    }
-
-    private func finishInstall(ok: Bool) {
-        lock.lock(); defer { lock.unlock() }
-        installTask = nil
-        if !ok { declined = true }
     }
 
     /// Build the `DockerEventsWatcher` `onPorts` callback. The full desired set is
@@ -306,6 +368,8 @@ package enum PortHelperClient {
 
 /// Public, read-only view of the installer used by `EngineRuntime` to choose the DNS port.
 public enum PortHelperState {
+    /// Installed at the required revision and its socket is up (no prompt, no side effects).
+    public static var isInstalled: Bool { PortHelperInstaller.isInstalledAndCurrent() }
 }
 
 enum PortHelperInstaller {

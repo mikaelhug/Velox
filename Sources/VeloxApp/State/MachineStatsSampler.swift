@@ -53,7 +53,7 @@ final class MachineStatsSampler: Retainable {
     @ObservationIgnored private var gate: RetainGate!
     @ObservationIgnored private var tick: Task<Void, Never>?
     @ObservationIgnored private var raw: [VMProcessKey: VMProcessUsage] = [:]
-    @ObservationIgnored private var exitWatches: [VMProcessKey: VMExitWatch] = [:]
+    @ObservationIgnored private var exitWatches: [VMProcessKey: ProcessExitWatch] = [:]
     @ObservationIgnored private var appsObservation: NSKeyValueObservation?
     @ObservationIgnored private var activationObserver: NSObjectProtocol?
     @ObservationIgnored private var nameAttempts: [VMProcessKey: Int] = [:]
@@ -231,7 +231,7 @@ final class MachineStatsSampler: Retainable {
     }
 
     nonisolated private static func watchExit(_ key: VMProcessKey, queue: DispatchQueue,
-                                              sampler: MachineStatsSampler) -> VMExitWatch {
+                                              sampler: MachineStatsSampler) -> ProcessExitWatch {
         VMProcessProbe.watchExit(key, queue: queue) { [weak sampler] key in
             DispatchQueue.main.async {
                 MainActor.assumeIsolated { sampler?.exited(key) }

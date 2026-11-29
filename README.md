@@ -104,10 +104,44 @@ docker run -d --name db -e POSTGRES_HOST_AUTH_METHOD=trust postgres
 psql -h db.velox.local -U postgres   # any protocol, not just HTTP
 ```
 
-Compose services resolve as `<service>.<project>.velox.local`. This needs a
-one-time admin grant on first launch (a tiny root helper installs a route and
-an `/etc/resolver` entry — control-plane only, it never touches connection
-data); decline it and everything else still works.
+Compose services resolve as `<service>.<project>.velox.local`, and Velox
+virtual machines as `<vm>.vm.velox.local`. This needs a one-time admin grant
+on first launch (a tiny root helper installs a route and an `/etc/resolver`
+entry — control-plane only, it never touches connection data); decline it and
+everything else still works.
+
+The names are answered by one small DNS responder on loopback that runs as
+long as Velox does, so a stopped or idle engine answers "no such name" at once
+instead of making lookups wait. Only one Velox process answers at a time: while
+the app is open, containers of an engine started with `velox start` don't
+resolve by name until the app quits (and vice versa for VM names).
+
+### Turning container DNS names off
+
+The `/etc/resolver/velox.local` entry is optional. Switch it off in
+**Settings → General → Network → Container DNS names**, or from the CLI:
+
+```bash
+velox dns status   # setting, resolver file, responder
+velox dns off      # remove /etc/resolver/velox.local
+velox dns on       # put it back (asks for the admin grant if needed)
+```
+
+Off removes only the resolver entry: published ports, container routes and VMs
+keep working; you just reach containers by IP or `localhost:<port>` instead of
+by name.
+
+### Cloudflare WARP and other VPNs
+
+Velox works with Cloudflare WARP. If names or container IPs stop answering
+while WARP is connected:
+
+- **Connect WARP before starting Velox**, or use WARP's **Traffic only** mode
+  (it leaves macOS DNS alone, so `*.velox.local` keeps resolving).
+- Keep **`172.16.0.0/12`** and **`192.168.0.0/16`** in WARP's **Split Tunnels
+  → Exclude** list (they are there by default). Removing them sends container
+  traffic into the tunnel.
+- Still stuck? `velox dns off` and use published ports.
 
 ## Workspaces
 

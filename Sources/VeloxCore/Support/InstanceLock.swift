@@ -61,15 +61,23 @@ public final class InstanceLock {
     /// `O_CLOEXEC` keeps child processes (e.g. spawned `docker` CLIs) from inheriting
     /// the lock fd. Returns the locked fd; the caller owns its lifetime.
     private static func openLocked(_ url: URL, busy: VeloxError) throws -> Int32 {
-        let fd = open(url.path, O_RDONLY | O_CREAT | O_CLOEXEC, 0o644)
-        guard fd >= 0 else {
-            throw VeloxError.socketSetupFailed("open(\(url.lastPathComponent))", errno)
-        }
+        let fd = try openLockFile(url)
         if flock(fd, LOCK_EX | LOCK_NB) != 0 {
             let err = errno
             close(fd)
             if err == EWOULDBLOCK { throw busy }
             throw VeloxError.socketSetupFailed("flock(\(url.lastPathComponent))", err)
+        }
+        return fd
+    }
+
+    /// Open (creating if needed) a lock file, unlocked. `O_CLOEXEC`: a spawned child must never
+    /// inherit the fd, or it would keep the lock held after this process exits. Shared with
+    /// `NameService`'s `names.lock` so the open/`flock` discipline lives in one place (§10).
+    static func openLockFile(_ url: URL) throws -> Int32 {
+        let fd = open(url.path, O_RDONLY | O_CREAT | O_CLOEXEC, 0o644)
+        guard fd >= 0 else {
+            throw VeloxError.socketSetupFailed("open(\(url.lastPathComponent))", errno)
         }
         return fd
     }

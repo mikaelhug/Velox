@@ -13,6 +13,63 @@ import VeloxCore
     downloaderTests()
     percentThrottleTests()
     updaterRefusalTests()
+    processExitWatchTests()
+}
+
+/// One `KERN_PROC_PID` reader behind both start-time APIs (§10), and the watch's state
+/// confined to a serial queue even when the caller's queue (the default) is concurrent.
+@MainActor private func processExitWatchTests() {
+    section("ProcessExitWatch")
+    for pid in [getpid(), pid_t(1)] {
+        let ident = VMProcessProbe.identity(pid)
+        check(ident != nil && ident?.0.startTime == ProcessStartTime.of(pid),
+              "identity and ProcessStartTime.of agree (pid \(pid))")
+    }
+    check(ProcessStartTime.of(999_999) == nil && VMProcessProbe.identity(999_999) == nil,
+          "a gone pid: both nil")
+    let root = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
+        .appendingPathComponent("../../Sources").standardizedFileURL
+    func source(_ rel: String) -> String {
+        (try? String(contentsOf: root.appendingPathComponent(rel), encoding: .utf8)) ?? ""
+    }
+    let watchSrc = source("VeloxCore/Support/ProcessExitWatch.swift")
+    let probeSrc = source("VeloxCore/Machines/VMProcessProbe.swift")
+    check(!watchSrc.isEmpty && !probeSrc.isEmpty, "sources readable")
+    check(watchSrc.components(separatedBy: "KERN_PROC_PID, pid]").count == 2
+          && !probeSrc.contains("KERN_PROC_PID]"), "one KERN_PROC_PID reader")
+    check(watchSrc.contains("target: queue)"), "watch state runs on a private serial queue")
+
+    // Many watches on the default (concurrent) queue, each armed on a pid that is already gone
+    // and cancelled at once: no handler may run twice.
+    let n = 200
+    let counts = Locked([Int](repeating: 0, count: n))
+    var watches: [ProcessExitWatch] = []
+    for i in 0..<n {
+        let w = ProcessExitWatch.watch(pid: 999_999) { counts.withLock { $0[i] += 1 } }
+        if i % 2 == 0 { w.cancel() }
+        watches.append(w)
+    }
+    var waited = 0
+    while waited < 40, counts.withLock({ c in (0..<n).contains { $0 % 2 == 1 && c[$0] == 0 } }) {
+        usleep(25_000); waited += 1
+    }
+    let c = counts.withLock { $0 }
+    check(c.allSatisfy { $0 <= 1 }, "each handler runs at most once")
+    check((0..<n).allSatisfy { $0 % 2 == 0 || c[$0] == 1 }, "uncancelled watches on a gone pid fire")
+
+    // A handler on a serial caller queue still runs there.
+    let callerQueue = DispatchQueue(label: "selftest.exitwatch.caller")
+    let key = DispatchSpecificKey<Bool>()
+    callerQueue.setSpecific(key: key, value: true)
+    let onCaller = Locked<Bool?>(nil)
+    let w = ProcessExitWatch.watch(pid: 999_999, queue: callerQueue) {
+        onCaller.withLock { $0 = DispatchQueue.getSpecific(key: key) == true }
+    }
+    waited = 0
+    while waited < 40, onCaller.withLock({ $0 }) == nil { usleep(25_000); waited += 1 }
+    check(onCaller.withLock { $0 } == true, "handler runs on (a queue targeting) the caller's queue")
+    _ = w
+    watches.removeAll()
 }
 
 @MainActor private func updaterRefusalTests() {

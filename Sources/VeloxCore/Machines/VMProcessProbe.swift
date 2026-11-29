@@ -33,6 +33,9 @@ public struct VMProcessKey: Hashable, Sendable {
         self.startMicros = startMicros
     }
 
+    /// The start-time half of the identity, as `ProcessExitWatch` checks it.
+    public var startTime: ProcessStartTime { ProcessStartTime(seconds: startSeconds, micros: startMicros) }
+
     /// Wall-clock start: the right base for uptime (it includes time the Mac slept).
     public var startedAt: Date {
         Date(timeIntervalSince1970: Double(startSeconds) + Double(startMicros) / 1_000_000)
@@ -254,19 +257,14 @@ public enum VMProcessProbe {
         return String(decoding: buf.prefix(Int(n)), as: UTF8.self)
     }
 
-    /// One pid's (pid, start time) and uid via `KERN_PROC_PID` — the same fields `discover` reads
+    /// One pid's (pid, start time) and uid via the shared `KERN_PROC_PID` reader
+    /// (`ProcessInfoRecord`, also behind `ProcessStartTime.of`) — the same fields `discover` reads
     /// from the whole table, so the keys agree. Answers for another user's process too. nil once
     /// the pid is gone.
     public static func identity(_ pid: pid_t) -> (VMProcessKey, uid_t)? {
-        var info = kinfo_proc()
-        var size = MemoryLayout<kinfo_proc>.stride
-        var mib: [Int32] = [CTL_KERN, KERN_PROC, KERN_PROC_PID, pid]
-        guard sysctl(&mib, 4, &info, &size, nil, 0) == 0, size > 0,
-              info.kp_proc.p_pid == pid else { return nil }
-        let start = info.kp_proc.p_starttime
-        return (VMProcessKey(pid: pid, startSeconds: Int(start.tv_sec),
-                             startMicros: Int(start.tv_usec)),
-                info.kp_eproc.e_ucred.cr_uid)
+        guard let rec = ProcessInfoRecord.of(pid) else { return nil }
+        return (VMProcessKey(pid: pid, startSeconds: rec.startTime.seconds,
+                             startMicros: rec.startTime.micros), rec.uid)
     }
 
     /// Open vnodes with their write mode. nil when refused (another user) or gone.
@@ -359,66 +357,14 @@ public enum VMProcessProbe {
     /// True while the process with this exact key exists (EPERM counts as alive: another
     /// user's process).
     public static func isAlive(_ key: VMProcessKey) -> Bool {
-        if kill(key.pid, 0) != 0 && errno == ESRCH { return false }
-        return identity(key.pid)?.0 == key
+        ProcessExitWatch.isAlive(key.pid, startTime: key.startTime)
     }
 
     /// Calls `handler` once on `queue` when the process exits — about 2 ms after VZ reports
-    /// the stop, even though the caller is neither its parent nor its creator. A source armed
-    /// on an already-dead pid never fires, so liveness is re-checked after arming and a dead
-    /// (or reused) pid reports at once.
+    /// the stop, even though the caller is neither its parent nor its creator. The shared
+    /// `ProcessExitWatch` (§10), keyed by start time so a reused pid reports at once.
     public static func watchExit(_ key: VMProcessKey, queue: DispatchQueue,
-                                 handler: @escaping @Sendable (VMProcessKey) -> Void) -> VMExitWatch {
-        let watch = VMExitWatch(key: key, queue: queue, handler: handler)
-        watch.arm()
-        return watch
-    }
-}
-
-/// A one-shot exit notification for one VM process; see `VMProcessProbe.watchExit`.
-public final class VMExitWatch: @unchecked Sendable {
-    public let key: VMProcessKey
-    private let queue: DispatchQueue
-    private let handler: @Sendable (VMProcessKey) -> Void
-    // Confined to `queue`.
-    private var source: DispatchSourceProcess?
-    private var finished = false
-
-    fileprivate init(key: VMProcessKey, queue: DispatchQueue,
-                     handler: @escaping @Sendable (VMProcessKey) -> Void) {
-        self.key = key
-        self.queue = queue
-        self.handler = handler
-    }
-
-    deinit { source?.cancel() }
-
-    fileprivate func arm() {
-        queue.async { [self] in
-            guard !finished else { return }
-            let src = DispatchSource.makeProcessSource(identifier: key.pid, eventMask: .exit,
-                                                       queue: queue)
-            src.setEventHandler { [weak self] in self?.fire() }
-            source = src
-            src.resume()
-            if !VMProcessProbe.isAlive(key) { fire() }
-        }
-    }
-
-    /// Stops watching; the handler won't be called afterwards.
-    public func cancel() {
-        queue.async { [self] in
-            finished = true
-            source?.cancel()
-            source = nil
-        }
-    }
-
-    private func fire() {
-        guard !finished else { return }
-        finished = true
-        source?.cancel()
-        source = nil
-        handler(key)
+                                 handler: @escaping @Sendable (VMProcessKey) -> Void) -> ProcessExitWatch {
+        ProcessExitWatch.watch(pid: key.pid, startTime: key.startTime, queue: queue) { handler(key) }
     }
 }

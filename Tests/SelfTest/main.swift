@@ -238,16 +238,19 @@ do {
 section("NameDNSResponder")
 do {
     /// A minimal DNS query: header (id 0xBEEF, RD) + QNAME labels + qtype/qclass IN.
-    func query(_ name: String, qtype: UInt8 = 1) -> [UInt8] {
-        var q: [UInt8] = [0xBE, 0xEF, 0x01, 0x00, 0, 1, 0, 0, 0, 0, 0, 0]
-        for label in name.split(separator: ".") {
-            q.append(UInt8(label.utf8.count)); q.append(contentsOf: Array(label.utf8))
-        }
-        q.append(contentsOf: [0, 0, qtype, 0, 1])
-        return q
+    func query(_ name: String, qtype: UInt16 = 1) -> [UInt8] {
+        NameDNSResponder.query(name: name, qtype: qtype, id: 0xBEEF)
     }
     let registry = NameRegistry()
     registry.update(["web": inet_addr("172.17.0.2")])
+
+    // The one query encoder (also the `velox dns status` probe): exact wire bytes.
+    equal(NameDNSResponder.query(name: "velox.local", qtype: 6, id: 0x5645),
+          [0x56, 0x45, 0x01, 0x00, 0, 1, 0, 0, 0, 0, 0, 0,
+           5, 0x76, 0x65, 0x6C, 0x6F, 0x78, 5, 0x6C, 0x6F, 0x63, 0x61, 0x6C, 0, 0, 6, 0, 1],
+          "query builder: header + QNAME + SOA/IN")
+    equal(NameDNSResponder.query(name: String(repeating: "a", count: 70) + ".local").count,
+          12 + 1 + 63 + 1 + 5 + 1 + 4, "query builder: labels clamped to 63 bytes")
 
     if let (name, qtype, qend) = NameDNSResponder.parseQName(query("WeB.Velox.Local")) {
         equal(name, "web.velox.local", "qname lowercased")
@@ -272,7 +275,7 @@ do {
     equal(Int(aaaa[7]), 0, "AAAA → empty answer section")
 
     let foreign = NameDNSResponder.buildReply(query("example.com"), registry: registry)
-    equal(Int(foreign[3] & 0x0F), 3, "non-velox.local suffix → NXDOMAIN")
+    equal(Int(foreign[3] & 0x0F), 5, "non-velox.local suffix → REFUSED (not our zone)")
 }
 
 // MARK: NXDOMAIN carries an SOA so the negative answer is not cached for long
@@ -285,11 +288,7 @@ section("NameDNSResponder.nxdomain")
     // the responder answered it correctly the whole time. RFC 2308: the negative-cache TTL is
     // the SOA MINIMUM in the authority section. Driven through the public entry point, so this
     // is what actually goes on the wire.
-    var q: [UInt8] = [0x12, 0x34, 0x01, 0x00, 0, 1, 0, 0, 0, 0, 0, 0]
-    for label in "nope.velox.local".split(separator: ".") {
-        q.append(UInt8(label.utf8.count)); q.append(contentsOf: Array(label.utf8))
-    }
-    q.append(contentsOf: [0, 0x00, 0x01, 0x00, 0x01])          // root, QTYPE=A, QCLASS=IN
+    let q = NameDNSResponder.query(name: "nope.velox.local", id: 0x1234)   // QTYPE=A, QCLASS=IN
     let r = NameDNSResponder.buildReply(q, registry: NameRegistry())
     equal(Int(r[3] & 0x0f), 3, "RCODE is NXDOMAIN")
     equal((Int(r[6]) << 8) | Int(r[7]), 0, "ANCOUNT is 0")
@@ -2651,6 +2650,35 @@ runSessionCheckpointsTests()
 runMachineSettingsTests()
 runDeepLinkTests()
 runFDIOTests()
+runNameServiceTests()
+runContainerDNSTests()
+
+// One mechanism decides who serves the DNS port: `names.lock` (§10). The cross-process
+// claim/yield/holder handover it replaced must not creep back.
+section("NameService: names.lock is the only handover")
+do {
+    let root = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
+        .appendingPathComponent("../../Sources").standardizedFileURL
+    func source(_ rel: String) -> String {
+        (try? String(contentsOf: root.appendingPathComponent(rel), encoding: .utf8)) ?? ""
+    }
+    let svc = source("VeloxCore/Proxy/NameService.swift")
+    let app = source("VeloxApp/State/EngineController.swift")
+    let cli = source("velox/main.swift")
+    let runtime = source("VeloxCore/VM/EngineRuntime.swift")
+    check(!svc.isEmpty && !app.isEmpty && !cli.isEmpty && !runtime.isEmpty, "sources readable")
+    check(svc.contains("flock(fd, LOCK_EX | LOCK_NB)") && svc.contains("flock(fd, LOCK_EX)"),
+          "start tries the lock, then one waiter blocks on it")
+    check(svc.contains("lockPath: URL = Paths.namesLock"), "the lock is ~/.velox/names.lock")
+    for gone in ["claimNotification", "yieldedNotification", "releasedNotification",
+                 "holderQueryNotification", "holderNotification", "machinesNotification",
+                 "dev.velox.names.", "ProcessExitWatch", "claim(", "releaseAndAnnounce"] {
+        check(!svc.contains(gone) && !app.contains(gone) && !cli.contains(gone) && !runtime.contains(gone),
+              "no `\(gone)` left")
+    }
+    check(svc.components(separatedBy: "DistributedNotificationCenter").count == 2,
+          "only the setting-change signal is distributed")
+}
 
 // MARK: macOS install-completed marker (Install vs Start survives a relaunch)
 
@@ -3043,6 +3071,45 @@ do {
     check(session.contains("noteSecureBootBlock(ranFor: ranFor, consoleOffset: consoleOffset)"),
           "vmEnded checks for a Secure Boot block")
     check(session.contains("\"Secure Boot may have blocked boot.\""), "Secure Boot notice text")
+}
+
+// MARK: MachineDNSName.canPublish
+
+section("MachineDNSName.canPublish")
+do {
+    let mac = "02:00:00:aa:bb:cc"
+    let net = MachineNetwork(id: "abcd1234", name: "lab", gateway: "192.168.70.1",
+                             reservations: [.init(mac: mac, ip: "192.168.70.100")])
+    var loads = 0
+    func nets() -> [MachineNetwork] { loads += 1; return [net] }
+    check(MachineDNSName.canPublish(.init(mode: .nat, macAddress: mac), networks: nets()),
+          "NAT VM can be published")
+    check(!MachineDNSName.canPublish(.init(mode: .bridged, bridgeInterface: "en0", macAddress: mac),
+                                     networks: nets()), "bridged VM is never published")
+    equal(loads, 0, "networks not read for NAT or bridged")
+    check(MachineDNSName.canPublish(.init(mode: .vmnet, networkID: "abcd1234", macAddress: mac.uppercased()),
+                                    networks: nets()), "vmnet VM with a reservation is published")
+    check(!MachineDNSName.canPublish(.init(mode: .vmnet, networkID: "abcd1234", macAddress: "02:00:00:11:22:33"),
+                                     networks: nets()), "vmnet VM without a reservation is not")
+    check(!MachineDNSName.canPublish(.init(mode: .vmnet, networkID: "ffff0000", macAddress: mac),
+                                     networks: nets()), "vmnet VM on an unknown network is not")
+    check(!MachineDNSName.canPublish(.init(mode: .vmnet, networkID: nil, macAddress: mac),
+                                     networks: nets()), "vmnet VM with no network id is not")
+}
+
+// MARK: Lease status after a resume (now baseline)
+
+section("DHCPLeases.status with a resume-time baseline")
+do {
+    let mac: [UInt8] = [2, 0, 0, 0xaa, 0xbb, 0xcc]
+    let now = Date().timeIntervalSince1970
+    let lease = { (e: Double?) in [DHCPLease(ipAddress: "192.168.64.9", hardwareType: 1, macAddress: mac, expiry: e)] }
+    equal(DHCPLeases.status(for: mac, in: lease(now + 600), baseline: now), .live("192.168.64.9"),
+          "resumed: unexpired lease is live")
+    equal(DHCPLeases.status(for: mac, in: lease(now - 600), baseline: now), .lastKnown("192.168.64.9"),
+          "resumed: expired lease is last-known only")
+    equal(DHCPLeases.status(for: mac, in: lease(nil), baseline: now), .lastKnown("192.168.64.9"),
+          "resumed: lease without expiry is not live")
 }
 
 // MARK: Summary

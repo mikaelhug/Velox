@@ -138,6 +138,8 @@ private struct GeneralPane: View {
                 Text("Points `docker` at Velox in every terminal.")
             }
 
+            ContainerDNSSection(config: $config)
+
             Section("About") {
                 LabeledContent("Velox", value: Versions.velox)
                 LabeledContent("Kernel", value: Versions.kernelVersion)
@@ -194,6 +196,61 @@ private struct GeneralPane: View {
                 .disabled(engine.checkingForUpdate || engine.updateInProgress)
             }
         }
+    }
+}
+
+/// "Container DNS names": `/etc/resolver/velox.local` → the app's loopback responder. Applies
+/// live (`EngineController.applyRuntimeConfig`); the status is read on appear and after each
+/// apply, never polled.
+private struct ContainerDNSSection: View {
+    @Binding var config: VeloxConfig
+    @Environment(EngineController.self) private var engine
+
+    var body: some View {
+        let status = engine.containerDNS
+        Section {
+            Toggle("Container DNS names", isOn: $config.containerDNSNames)
+            LabeledContent("Resolver") {
+                HStack(spacing: 8) {
+                    if status.applying { ProgressView().controlSize(.small) }
+                    Text(resolverText(status)).foregroundStyle(.secondary)
+                    if showsRetry(status) {
+                        Button(config.containerDNSNames ? "Install" : "Remove") {
+                            engine.retryContainerDNS()
+                        }
+                    }
+                }
+            }
+            .help(ResolverPlan.filePath)
+            LabeledContent("Responder") {
+                Text(status.responderBound ? "Running" : status.waiting ? "In velox start" : "Unavailable")
+                    .foregroundStyle(.secondary)
+            }
+            .help("127.0.0.1:\(NamedAccess.dnsPort)")
+        } header: {
+            Text("Network")
+        } footer: {
+            Text("Resolves *.\(NamedAccess.domain).")
+        }
+        .task { await engine.refreshContainerDNSStatus() }
+    }
+
+    private func resolverText(_ status: EngineController.ContainerDNSStatus) -> String {
+        if status.applying { return "Applying…" }
+        // The last apply couldn't carry out the setting (helper declined or unreachable):
+        // say so while the file still disagrees; Retry stays beside it.
+        if status.failed, showsRetry(status) { return "Failed" }
+        switch status.resolver {
+        case .matches: return "Installed"
+        case .stale:   return "Points elsewhere"
+        case .absent:  return "Not installed"
+        }
+    }
+
+    private func showsRetry(_ status: EngineController.ContainerDNSStatus) -> Bool {
+        guard !status.applying else { return false }
+        let wanted: ResolverPlan.FileState = config.containerDNSNames ? .matches : .absent
+        return status.resolver != wanted
     }
 }
 
