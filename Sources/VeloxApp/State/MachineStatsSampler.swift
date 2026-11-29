@@ -58,7 +58,22 @@ final class MachineStatsSampler: Retainable {
     @ObservationIgnored private var activationObserver: NSObjectProtocol?
     @ObservationIgnored private var nameAttempts: [VMProcessKey: Int] = [:]
     /// KVO on `localizedName`, one per other app's VM whose name hasn't resolved yet.
-    @ObservationIgnored private var nameObservations: [VMProcessKey: NSKeyValueObservation] = [:]
+    @ObservationIgnored private var nameObservations: [VMProcessKey: NameWatch] = [:]
+
+    /// A `localizedName` KVO together with the app it observes. KVO does not retain the
+    /// observed object, and an `NSRunningApplication` freed with an observer still registered
+    /// crashes the next LaunchServices update for that pid (seen on an engine restart), so the
+    /// watch owns the app and drops the observation first.
+    private final class NameWatch {
+        let app: NSRunningApplication
+        let observation: NSKeyValueObservation
+        init(app: NSRunningApplication, observation: NSKeyValueObservation) {
+            self.app = app
+            self.observation = observation
+        }
+        func invalidate() { observation.invalidate() }
+        deinit { observation.invalidate() }   // before `app` can go
+    }
     private let nameAttemptCap = 10
     @ObservationIgnored private var discovering = false
     /// `Paths.comparablePath` of each Velox VM process's bundle, from the last discovery.
@@ -335,13 +350,13 @@ final class MachineStatsSampler: Retainable {
     /// KVO on one app's `localizedName`. The handler runs on whatever thread AppKit posts from,
     /// so it is formed nonisolated (S7) and hops to main with the String only.
     nonisolated private static func observeName(of app: NSRunningApplication, key: VMProcessKey,
-                                                sampler: MachineStatsSampler) -> NSKeyValueObservation {
-        app.observe(\.localizedName, options: [.new]) { [weak sampler] _, change in
+                                                sampler: MachineStatsSampler) -> NameWatch {
+        NameWatch(app: app, observation: app.observe(\.localizedName, options: [.new]) { [weak sampler] _, change in
             guard let name = change.newValue ?? nil, isResolved(name) else { return }
             DispatchQueue.main.async {
                 MainActor.assumeIsolated { sampler?.nameResolved(key, name) }
             }
-        }
+        })
     }
 
     private func nameResolved(_ key: VMProcessKey, _ name: String) {
