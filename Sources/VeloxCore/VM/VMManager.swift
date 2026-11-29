@@ -401,19 +401,27 @@ public final class VMManager: NSObject, VZVirtualMachineDelegate, VZUSBControlle
         }
     }
 
-    /// Unplug the USB device `attachUSB` returned. Unknown ids succeed (already gone).
+    /// Unplug the USB device `attachUSB` returned. Unknown ids succeed (already gone); a caller
+    /// that must tell the two apart uses `detachUSB(reporting:completion:)`.
     public func detachUSB(_ id: UUID, completion: @escaping @Sendable (Result<Void, Error>) -> Void) {
+        detachUSB(reporting: id) { completion($0.map { _ in () }) }
+    }
+
+    /// Unplug the USB device `attachUSB` returned: `.success(true)` once it is detached,
+    /// `.success(false)` when this machine has no device with that id (already gone, or an id
+    /// from an earlier boot) — nothing was unplugged.
+    public func detachUSB(reporting id: UUID, completion: @escaping @Sendable (Result<Bool, Error>) -> Void) {
         queue.async {
             guard let vm = self.vm else { completion(.failure(VeloxError.vmNotRunning)); return }
             for controller in vm.usbControllers {
                 if let device = controller.usbDevices.first(where: { $0.uuid == id }) {
                     controller.detach(device: device) { error in
-                        completion(error.map { .failure($0) } ?? .success(()))
+                        completion(error.map { .failure($0) } ?? .success(true))
                     }
                     return
                 }
             }
-            completion(.success(()))
+            completion(.success(false))
         }
     }
 

@@ -199,11 +199,21 @@ public enum MachineStore {
     // MARK: - Operations
 
     /// Create a bundle for `spec` in `directory` (default `~/.velox/machines`) and list it.
-    /// A failed registration removes the bundle this call just created.
+    /// A failed registration removes the bundle this call just created. The bundle name skips
+    /// every listed VM's path as well as what is on disk (a "Not found" row still holds its
+    /// path); `validate`, inside the mutate, stays the final guard against a concurrent writer.
     @discardableResult
     public static func create(_ spec: MachineSpec, in directory: URL? = nil) throws -> MachineBundle {
-        if try load().entry(id: spec.id) != nil { throw VeloxError.machine(idTaken) }
-        let bundle = try MachineBundle.create(in: directory ?? Paths.machines, spec: spec)
+        // Before anything is written: a VM whose installer vanished since it was picked would
+        // be built only to fail its first boot ("Install media not found.").
+        if let media = spec.installMedia, media.attached {
+            try InstallImage.requireReadable(media.url, kind: media.kind)
+        }
+        let manifest = try load()
+        if manifest.entry(id: spec.id) != nil { throw VeloxError.machine(idTaken) }
+        let taken = Set(manifest.machines.map { Paths.comparablePath($0.bundle.url) })
+        let bundle = try MachineBundle.create(in: directory ?? Paths.machines, spec: spec,
+                                              taken: taken)
         do {
             try mutate { manifest in
                 guard manifest.entry(id: spec.id) == nil else { throw VeloxError.machine(idTaken) }
@@ -214,6 +224,47 @@ public enum MachineStore {
             throw error
         }
         return bundle
+    }
+
+    // MARK: New VM defaults (pure)
+
+    /// The key two VM names collide on: the DNS label Velox publishes the VM under
+    /// (`MachineDNSName.label`, so "Linux" and "linux" collide), else the case-folded name.
+    static func nameKey(_ name: String) -> String {
+        let clean = MachineSpec.normalized(name)
+        return MachineDNSName.label(clean) ?? clean.lowercased()
+    }
+
+    /// Whether `name` collides with one of `names` (`nameKey`). Advisory: two VMs may share a
+    /// name, but the later one then answers DNS only by its id.
+    public static func isNameInUse(_ name: String, among names: some Sequence<String>) -> Bool {
+        let key = nameKey(name)
+        return names.contains { nameKey($0) == key }
+    }
+
+    /// `base`, or the first of `base 2`, `base 3`, … that collides with none of `names`
+    /// (`nameKey`), within `MachineSpec.maxNameLength`. The New VM sheet's default name.
+    public static func unusedName(_ base: String, among names: some Sequence<String>) -> String {
+        let keys = Set(names.map(nameKey))
+        let clean = MachineSpec.normalized(base)
+        guard keys.contains(nameKey(clean)) else { return clean }
+        var n = 2
+        while true {
+            let suffix = " \(n)"
+            let stem = String(clean.prefix(MachineSpec.maxNameLength - suffix.count))
+                .trimmingCharacters(in: .whitespaces)
+            let candidate = stem + suffix
+            if !keys.contains(nameKey(candidate)) { return candidate }
+            n += 1
+        }
+    }
+
+    /// Whether a new disk of `diskBytes` leaves under 1 GiB of the `freeBytes` its volume has.
+    /// Advisory only — the disk is sparse, so creating it costs nearly nothing; filling it
+    /// is what would run the volume out.
+    public static func isFreeSpaceLow(freeBytes: Int64, diskBytes: UInt64) -> Bool {
+        let needed = Int64(clamping: diskBytes).addingReportingOverflow(1 << 30)
+        return needed.overflow || freeBytes < needed.partialValue
     }
 
     /// The refusal for a bundle that is already a row.
@@ -288,6 +339,143 @@ public enum MachineStore {
                 throw VeloxError.machine("VM not found.")
             }
             manifest.machines[i].path = bundle.url.path
+        }
+    }
+}
+
+/// The installer a new VM boots from: an `.iso` (or raw `.img`) for Linux, an `.ipsw` for
+/// macOS. Checked when it is picked or dropped (off main — a few KB read), so the New VM sheet
+/// refuses an image this Mac can't boot instead of building a VM that never installs.
+public enum InstallImage {
+
+    /// "ISO not found." / "IPSW not found." Short (§13).
+    public static func notFound(_ kind: MachineSpec.InstallMedia.Kind) -> String {
+        kind == .ipsw ? "IPSW not found." : "ISO not found."
+    }
+    public static let notISO = "Not an ISO image."
+    public static let notArm64 = "Not an Arm64 ISO."
+    public static let notIPSW = "Not an IPSW file."
+
+    /// Throw `notFound(kind)` unless `url` is a readable regular file — the last check before
+    /// a VM is built from it.
+    public static func requireReadable(_ url: URL, kind: MachineSpec.InstallMedia.Kind) throws {
+        var st = stat()
+        guard stat(url.path, &st) == 0, st.st_mode & S_IFMT == S_IFREG,
+              access(url.path, R_OK) == 0 else {
+            throw VeloxError.machine(notFound(kind))
+        }
+    }
+
+    /// Why `url` can't install a VM on this Mac, or nil. An ISO must carry an ISO 9660 volume
+    /// descriptor (`CD001` at byte 0x8001; a raw `.img` may be a GPT/MBR disk instead) and must
+    /// not be built for another CPU: an `EFI/BOOT` folder without `BOOTAA64.EFI`, or — when the
+    /// image has no such folder — a file name that says `amd64`/`x86_64`. An IPSW must be a zip.
+    public static func problem(at url: URL, kind: MachineSpec.InstallMedia.Kind) -> String? {
+        let fd = open(url.path, O_RDONLY | O_CLOEXEC)
+        guard fd >= 0 else { return notFound(kind) }
+        defer { close(fd) }
+        var st = stat()
+        guard fstat(fd, &st) == 0, st.st_mode & S_IFMT == S_IFREG else { return notFound(kind) }
+
+        if kind == .ipsw {
+            return read(fd, 4, at: 0) == Data([0x50, 0x4B, 0x03, 0x04]) ? nil : notIPSW
+        }
+        if read(fd, 5, at: 0x8001) == Data("CD001".utf8) {
+            switch ISO9660.efiBootArchitecture(fd) {
+            case .arm64: return nil
+            case .other: return notArm64
+            case .unknown: return nameSaysOtherCPU(url) ? notArm64 : nil
+            }
+        }
+        // A raw disk image (`.img`): a GPT header or an MBR boot signature.
+        if url.pathExtension.lowercased() == "img",
+           read(fd, 8, at: 512) == Data("EFI PART".utf8)
+            || read(fd, 8, at: 4096) == Data("EFI PART".utf8)
+            || read(fd, 2, at: 510) == Data([0x55, 0xAA]) {
+            return nameSaysOtherCPU(url) ? notArm64 : nil
+        }
+        return notISO
+    }
+
+    /// The file name names another CPU (and not Arm64 too).
+    public static func nameSaysOtherCPU(_ url: URL) -> Bool {
+        let name = url.lastPathComponent.lowercased()
+        if ["arm64", "aarch64"].contains(where: name.contains) { return false }
+        return ["amd64", "x86_64", "x86-64", "i386", "i686"].contains(where: name.contains)
+    }
+
+    static func read(_ fd: Int32, _ count: Int, at offset: off_t) -> Data? {
+        var data = Data(count: count)
+        let n = data.withUnsafeMutableBytes { pread(fd, $0.baseAddress, count, offset) }
+        return n == count ? data : nil
+    }
+
+    /// Just enough ISO 9660 to list `/EFI/BOOT` in the primary volume's directory tree.
+    enum ISO9660 {
+        enum Architecture { case arm64, other, unknown }
+
+        struct Record { let name: String; let extent: UInt32; let size: UInt32; let isDirectory: Bool }
+
+        /// Which UEFI loaders `/EFI/BOOT` holds: `BOOTAA64.EFI` → Arm64; only another CPU's
+        /// (`BOOTX64.EFI`, `BOOTIA32.EFI`, …) → other; no such folder (El Torito only) → unknown.
+        static func efiBootArchitecture(_ fd: Int32) -> Architecture {
+            guard let pvd = InstallImage.read(fd, 2048, at: 0x8000), pvd[0] == 1 else { return .unknown }
+            let blockSize = Int(le16(pvd, 128))
+            guard blockSize >= 512, let root = record(in: pvd, at: 156) else { return .unknown }
+            var dir = root
+            for component in ["EFI", "BOOT"] {
+                guard let next = list(fd, dir, blockSize: blockSize)
+                    .first(where: { $0.isDirectory && $0.name == component }) else { return .unknown }
+                dir = next
+            }
+            let loaders = list(fd, dir, blockSize: blockSize)
+                .filter { !$0.isDirectory && $0.name.hasPrefix("BOOT") && $0.name.hasSuffix(".EFI") }
+                .map(\.name)
+            if loaders.contains("BOOTAA64.EFI") { return .arm64 }
+            return loaders.isEmpty ? .unknown : .other
+        }
+
+        /// A directory's records (no `.`/`..`), at most 256 KiB of it.
+        static func list(_ fd: Int32, _ dir: Record, blockSize: Int) -> [Record] {
+            let size = min(Int(dir.size), 256 << 10)
+            guard size > 0, let data = InstallImage.read(fd, size, at: off_t(dir.extent) * off_t(blockSize))
+            else { return [] }
+            var records: [Record] = []
+            var pos = 0
+            while pos < data.count {
+                let length = Int(data[pos])
+                if length == 0 {
+                    // Records never straddle a block: the rest of this one is padding.
+                    pos = (pos / blockSize + 1) * blockSize
+                    continue
+                }
+                if let r = record(in: data, at: pos), r.name != "\u{0}", r.name != "\u{1}" {
+                    records.append(r)
+                }
+                pos += length
+            }
+            return records
+        }
+
+        /// The directory record at `pos`: extent, size, directory flag, and its name upper-cased
+        /// without the `;1` version or a trailing dot.
+        static func record(in data: Data, at pos: Int) -> Record? {
+            guard pos + 33 <= data.count else { return nil }
+            let length = Int(data[pos]), nameLength = Int(data[pos + 32])
+            guard length >= 33 + nameLength, pos + 33 + nameLength <= data.count else { return nil }
+            let raw = data.subdata(in: (pos + 33)..<(pos + 33 + nameLength))
+            var name = String(decoding: raw, as: UTF8.self).uppercased()
+            if let semi = name.firstIndex(of: ";") { name = String(name[..<semi]) }
+            if name.hasSuffix("."), name.count > 1 { name.removeLast() }
+            return Record(name: name, extent: le32(data, pos + 2), size: le32(data, pos + 10),
+                          isDirectory: data[pos + 25] & 0x02 != 0)
+        }
+
+        static func le16(_ d: Data, _ i: Int) -> UInt16 {
+            UInt16(d[d.startIndex + i]) | UInt16(d[d.startIndex + i + 1]) << 8
+        }
+        static func le32(_ d: Data, _ i: Int) -> UInt32 {
+            (0..<4).reduce(UInt32(0)) { $0 | UInt32(d[d.startIndex + i + $1]) << (8 * $1) }
         }
     }
 }

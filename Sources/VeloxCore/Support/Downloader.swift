@@ -117,15 +117,31 @@ public enum Downloader {
         defer { session.finishTasksAndInvalidate() }
 
         let task = session.dataTask(with: request)
+        // Start and cancel are both serialized on `sink.queue`, the queue every delegate
+        // callback runs on, so their order is one fact rather than a race. The cancel handler
+        // can run first — before the body, or between the body and its setup operation (a
+        // task cancelled before `attempt`, or during the restart between two attempts) — and
+        // then the setup sees `cancelled` and fails at once instead of starting a request
+        // nobody will cancel. An unsynchronized `task.cancel()` here once let the completion
+        // arrive before the continuation was installed: the call hung forever, holding
+        // `<dest>.lock` for the life of the process.
         return try await withTaskCancellationHandler {
             try await withCheckedThrowingContinuation { (cont: CheckedContinuation<Outcome, Error>) in
                 sink.queue.addOperation {
-                    sink.continuation = cont
+                    if sink.cancelled {
+                        task.cancel()   // never resumed; lets the session invalidate
+                        cont.resume(throwing: Failure(message: Sink.canceledMessage))
+                        return
+                    }
+                    sink.install(cont)
                     task.resume()
                 }
             }
         } onCancel: {
-            task.cancel()
+            sink.queue.addOperation {
+                sink.cancelled = true
+                task.cancel()
+            }
         }
     }
 
@@ -163,6 +179,83 @@ public enum Downloader {
     package static func tryLock(for dest: URL) -> InstanceLock? {
         try? InstanceLock(at: lockURL(for: dest), busy: .machine("Already downloading."))
     }
+
+    /// Mark a finished `dest` in use (its writer lock, so `tryLock` — a cache eviction or
+    /// Clear — fails while any holder remains). Reference-counted in this process: the first
+    /// holder takes the `flock`, later holders of the same path share it, and it is released
+    /// when the last hold goes. Needed because `flock` is per open file: two plain `tryLock`
+    /// holders in one process exclude each other, so a second reader of the same file would
+    /// get nil and be left unprotected the moment the first let go.
+    ///
+    /// Nil when the lock is held outside this table (a download in flight, another process):
+    /// that holder protects the file while it holds.
+    package static func holdInUse(_ dest: URL) -> InUseHold? {
+        let path = lockURL(for: dest).standardizedFileURL.path
+        let taken = inUse.withLock { table -> Bool in
+            if table.entries[path] != nil {
+                table.entries[path]!.count += 1
+                return true
+            }
+            guard let lock = tryLock(for: dest) else { return false }
+            table.entries[path] = (lock, 1)
+            return true
+        }
+        return taken ? InUseHold(path: path) : nil
+    }
+
+    /// Make `lock` — `dest`'s writer lock, just taken with `tryLock` — the first share of
+    /// `holdInUse`'s entry for it. No entry can exist yet: while one does, `tryLock` fails.
+    package static func adoptInUse(_ lock: InstanceLock, for dest: URL) -> InUseHold {
+        let path = lockURL(for: dest).standardizedFileURL.path
+        let duplicate = inUse.withLock { table -> InstanceLock? in
+            if table.entries[path] != nil { table.entries[path]!.count += 1; return lock }
+            table.entries[path] = (lock, 1)
+            return nil
+        }
+        duplicate?.release()
+        return InUseHold(path: path)
+    }
+
+    /// Holders currently sharing `dest`'s in-use lock in this process (0: none). For tests.
+    package static func inUseCount(_ dest: URL) -> Int {
+        let path = lockURL(for: dest).standardizedFileURL.path
+        return inUse.withLock { $0.entries[path]?.count ?? 0 }
+    }
+
+    /// One share of a `holdInUse` lock. `release()` is idempotent and also runs on deinit.
+    package final class InUseHold: @unchecked Sendable {
+        private let path: String
+        private let released = Locked(false)
+
+        fileprivate init(path: String) { self.path = path }
+
+        /// Still holding its share (not yet released).
+        package var isHeld: Bool { !released.value }
+
+        package func release() {
+            guard !released.withLock({ r in defer { r = true }; return r }) else { return }
+            let last = Downloader.inUse.withLock { table -> InstanceLock? in
+                guard let entry = table.entries[path] else { return nil }
+                if entry.count > 1 { table.entries[path]!.count -= 1; return nil }
+                table.entries[path] = nil
+                return entry.lock
+            }
+            last?.release()   // outside the table lock: close(2) can't stall other holders
+        }
+
+        deinit { release() }
+    }
+
+    /// The `holdInUse` table: one `InstanceLock` per lock path, with its holder count.
+    private final class InUseTable: @unchecked Sendable {
+        private let lock = NSLock()
+        var entries: [String: (lock: InstanceLock, count: Int)] = [:]
+        func withLock<R>(_ body: (InUseTable) -> R) -> R {
+            lock.lock(); defer { lock.unlock() }
+            return body(self)
+        }
+    }
+    private static let inUse = InUseTable()
 
     /// Wait until nothing holds `dest`'s writer lock: a blocking `flock` on a detached thread,
     /// woken by the holder's release (an event, not a poll). Takes the lock only to learn it was
@@ -255,7 +348,16 @@ public enum Downloader {
             q.name = "dev.velox.download"
             return q
         }()
-        var continuation: CheckedContinuation<Outcome, Error>?
+        static let canceledMessage = "Download canceled."
+        /// Set by the cancel handler (on `queue`): a setup operation that runs after it never
+        /// starts the request.
+        var cancelled = false
+        /// The caller waiting for this attempt, from the setup operation until the outcome.
+        private var continuation: CheckedContinuation<Outcome, Error>?
+        /// An outcome that arrived with no continuation installed yet, delivered by `install`.
+        /// (Defensive: the setup operation resumes the task only after installing, so today a
+        /// completion can't precede it — but a lost outcome is a hang, so none is ever dropped.)
+        private var pending: Result<Outcome, Error>?
         private let partial: URL
         private let validatorURL: URL
         private let requestedOffset: UInt64
@@ -274,6 +376,26 @@ public enum Downloader {
             self.validatorURL = validatorURL
             self.requestedOffset = offset
             self.progress = progress
+        }
+
+        /// Install the caller's continuation (on `queue`), delivering a stashed outcome at once.
+        func install(_ cont: CheckedContinuation<Outcome, Error>) {
+            if let pending {
+                self.pending = nil
+                cont.resume(with: pending)
+            } else {
+                continuation = cont
+            }
+        }
+
+        /// Resume the caller exactly once, or keep the outcome for `install`.
+        private func finish(_ result: Result<Outcome, Error>) {
+            if let continuation {
+                self.continuation = nil
+                continuation.resume(with: result)
+            } else if pending == nil {
+                pending = result
+            }
         }
 
         func urlSession(_ session: URLSession, dataTask: URLSessionDataTask,
@@ -349,7 +471,7 @@ public enum Downloader {
         func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
             if restart {
                 try? handle?.close(); handle = nil
-                continuation?.resume(returning: .restart); continuation = nil
+                finish(.success(.restart))
                 return
             }
             var outcome: Error? = failure ?? error
@@ -363,15 +485,14 @@ public enum Downloader {
             try? handle?.close()
             handle = nil
             if let outcome {
-                continuation?.resume(throwing: (outcome as? Failure) ?? Failure(
+                finish(.failure((outcome as? Failure) ?? Failure(
                     message: (outcome as NSError).code == NSURLErrorCancelled
-                        ? "Download canceled." : "Download failed: \(outcome.localizedDescription)"))
+                        ? Sink.canceledMessage : "Download failed: \(outcome.localizedDescription)")))
             } else {
                 total = written   // done: the last report is always 100 %
                 report(force: true)
-                continuation?.resume(returning: .done)
+                finish(.success(.done))
             }
-            continuation = nil
         }
 
         /// On a new whole percent, or ~0.3 s after the last report, whichever comes first.

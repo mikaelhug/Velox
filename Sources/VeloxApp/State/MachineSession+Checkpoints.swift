@@ -24,9 +24,8 @@ extension MachineSession {
             return nil
         }
         error = nil
-        snapshotBusy = true
-        activity = .checkpointing
-        defer { snapshotBusy = false; activity = nil }
+        beginSnapshotOp(.checkpointing)
+        defer { endSnapshotOp() }
         let bundle = self.bundle
         do {
             let meta: MachineCheckpoint
@@ -39,13 +38,29 @@ extension MachineSession {
                 }.value
             }
             if announce { notice = kind == .diskOnly ? "Disk checkpoint taken." : "Checkpoint taken." }
-            refreshBundleFacts()
             return meta
         } catch {
             self.error = VeloxError.brief(error)
-            refreshBundleFacts()
             return nil
         }
+    }
+
+    /// Hold the bundle for one checkpoint operation (`snapshotBusy`). The facts read bumped
+    /// here drops one already in flight: started before the hold, it may have probed this
+    /// operation's own `run.lock` and would latch "In use by another app".
+    private func beginSnapshotOp(_ activity: Activity?) {
+        snapshotBusy = true
+        self.activity = activity
+        refreshBundleFacts()
+    }
+
+    /// Release it. Activity first: clearing `snapshotBusy` may start a pending Restart right
+    /// away. The closing facts read runs with the hold gone, so it probes `run.lock` again and
+    /// clears a `lockedElsewhere` that no longer holds.
+    private func endSnapshotOp() {
+        activity = nil
+        snapshotBusy = false
+        refreshBundleFacts()
     }
 
     /// The running half of `takeCheckpoint`. The VZ half — save slot, detach/save or pause,
@@ -66,7 +81,7 @@ extension MachineSession {
         state = .saving
         // The save no longer holds the VM: drop the activity first, or `apply` keeps "Saving".
         defer {
-            activity = nil
+            if activity == .checkpointing { activity = nil }
             if link.isLive { apply(link.state) }
         }
         let result = await MachineSteps.checkpointLive(link, bundle: bundle, name: name, kind: kind,
@@ -75,6 +90,10 @@ extension MachineSession {
         // that started since holds the VM: `foreignSaveEnded` adopts them when it ends.
         if link.isLive, !link.isSuspending { adoptMedia(link.media) }
         let pending = try result.get()
+        // The guest runs again: uncover it. The commit's flushes, publish and thumbnail wait
+        // show as a capsule; `snapshotBusy` still keeps start, suspend and revert out.
+        activity = .committing
+        if link.isLive { apply(link.state) }
         // The capture writes off main; a disk-only checkpoint can commit before it lands.
         // Waited for after the resume, so it never lengthens the pause.
         await thumbnailSaved(after: thumbnailRevision)
@@ -118,9 +137,8 @@ extension MachineSession {
                 error = MachineLink.busy; return
             }
         }
-        snapshotBusy = true
-        activity = .reverting
-        defer { snapshotBusy = false; activity = nil }
+        beginSnapshotOp(.reverting)
+        defer { endSnapshotOp() }
 
         if isLive {
             // VZ reads aux storage when a machine is created — the old one must be gone
@@ -137,9 +155,9 @@ extension MachineSession {
         switch target.kind {
         case .poweredOff:
             let bundle = self.bundle
-            // Busy for the swap; leaving it re-reads the thumbnail the swap replaced (the
-            // window reloads on a state change).
-            state = .restoring
+            // The state stays at rest (.stopped/.suspended): no VM exists, so nothing may read
+            // as live — the quit would wait on it, Force Stop would offer to stop it. The
+            // `.reverting` activity and `snapshotBusy` drive the overlay and the status.
             do {
                 let outcome = try await Task.detached {
                     let outcome = try MachineSnapshots.revert(in: bundle, to: checkpointID)
@@ -150,10 +168,14 @@ extension MachineSession {
             } catch {
                 self.error = VeloxError.brief(error)
             }
+            // The swap replaced (or removed) the PNG: views showing it reload.
+            MachineThumbnailer.shared.didSave(id)
             let saved = await Task.detached { bundle.hasSavedState }.value
             hasSavedState = saved
             state = saved ? .suspended : .stopped
-            refreshBundleFacts()
+            // The checkpoint's hardware (or a half-journaled one): the list and inspector
+            // adopt what is on disk now, success or not.
+            await controller?.reload()
         case .live, .diskOnly:
             await start(recovery: false, provisioning: nil, revertTo: target)
         }
@@ -162,8 +184,8 @@ extension MachineSession {
     func renameCheckpoint(_ checkpointID: String, to name: String) async {
         let gate = capabilities.manageCheckpoints
         guard gate.isAllowed else { error = gate.reason ?? MachineLink.busy; return }
-        snapshotBusy = true
-        defer { snapshotBusy = false }
+        beginSnapshotOp(nil)
+        defer { endSnapshotOp() }
         let bundle = self.bundle
         do {
             _ = try await Task.detached {
@@ -173,15 +195,14 @@ extension MachineSession {
         } catch {
             self.error = VeloxError.brief(error)
         }
-        refreshBundleFacts()
     }
 
     /// Delete one checkpoint (allowed while the VM runs: a checkpoint shares no open file).
     func deleteCheckpoint(_ checkpointID: String) async {
         let gate = capabilities.manageCheckpoints
         guard gate.isAllowed else { error = gate.reason ?? MachineLink.busy; return }
-        snapshotBusy = true
-        defer { snapshotBusy = false }
+        beginSnapshotOp(nil)
+        defer { endSnapshotOp() }
         let bundle = self.bundle
         do {
             try await Task.detached { try MachineSnapshots.delete(checkpointID, in: bundle) }.value
@@ -189,7 +210,6 @@ extension MachineSession {
         } catch {
             self.error = VeloxError.brief(error)
         }
-        refreshBundleFacts()
     }
 
     /// Wait until the thumbnailer saved a frame newer than `revision` — its revision bump is

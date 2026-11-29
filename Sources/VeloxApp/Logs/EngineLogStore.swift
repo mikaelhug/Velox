@@ -21,7 +21,15 @@ final class EngineLogStore {
 
     private let capacity = 10_000
     private var nextID = 0
+    /// Bytes after the last LF: a line still being written, or one that never ends — the
+    /// guest's `login: ` prompt is the classic case. Emitted on its own once it has sat
+    /// unchanged for `partialHold`, at a `mark()`, and when the stream ends, so it is neither
+    /// hidden nor glued onto the next boot's first line.
     private var partial = ""
+    /// When `partial` last grew; the flush only emits it after `partialHold` of quiet, so a
+    /// line split across two reads is not cut in two.
+    private var partialSince = ContinuousClock.now
+    private static let partialHold: Duration = .milliseconds(50)
     private var pending: [Line] = []
     private var flushScheduled = false
     private var source: DispatchSourceRead?
@@ -62,17 +70,23 @@ final class EngineLogStore {
             // stale EOF forever, so tear it down instead of spinning a core.
             if n == 0 {
                 // Cancel on THIS queue, immediately. Hopping to the main actor first left the
-                // level-triggered source re-firing until the hop landed — one `Task` spawned
-                // per fire, spinning `dev.velox.enginelog` and flooding the main actor with a
-                // burst of no-op detaches. `cancel()` is idempotent, so the `detach()` below
-                // (which also clears the stored reference) stays correct.
+                // level-triggered source re-firing until the hop landed — one hop per fire,
+                // spinning `dev.velox.enginelog` and flooding the main actor with a burst of
+                // no-op detaches. `cancel()` is idempotent, so the `detach` below (which also
+                // clears the stored reference) stays correct.
                 src.cancel()
-                Task { @MainActor in self?.detach() }
+                // Only if this source is still the store's: a new boot may already have
+                // attached its own pipe by the time this lands, and a bare `detach()` would
+                // cancel THAT one — a blank console for the whole new run.
+                DispatchQueue.main.async { MainActor.assumeIsolated { self?.detach(ifCurrent: src) } }
                 return
             }
             guard n > 0 else { return }   // EINTR/EAGAIN — wait for the next event
             let chunk = String(decoding: buf[0 ..< n], as: UTF8.self)
-            Task { @MainActor in self?.ingest(chunk) }
+            // `DispatchQueue.main`, not a `Task` per chunk: the main queue is FIFO, so chunks
+            // (and the EOF detach after them) are ingested in the order they were read.
+            // Unstructured tasks carry no such ordering guarantee.
+            DispatchQueue.main.async { MainActor.assumeIsolated { self?.ingest(chunk) } }
         }
         src.setEventHandler(handler: handler)
         // `@Sendable` for the same reason as the event handler above, and it is NOT optional:
@@ -89,7 +103,19 @@ final class EngineLogStore {
         source = src
     }
 
-    func detach() { source?.cancel(); source = nil }
+    /// Stop draining. Whatever unterminated tail the stream ended on is kept as a line.
+    func detach() {
+        source?.cancel()
+        source = nil
+        emitPartial()
+        scheduleFlush()
+    }
+
+    /// `detach()`, but only while `src` is still the attached source (the EOF path).
+    private func detach(ifCurrent src: DispatchSourceRead) {
+        guard let source, source === src else { return }
+        detach()
+    }
 
     func clear() {
         lines.removeAll(keepingCapacity: true)
@@ -103,6 +129,7 @@ final class EngineLogStore {
     /// went down — which means a workspace switch would otherwise run two workspaces' boot
     /// logs together with nothing marking the seam.
     func mark(_ text: String) {
+        emitPartial()   // the previous run's unterminated tail is its own line, not the seam's
         appendLine("── velox: \(text) ──")
         scheduleFlush()
     }
@@ -116,12 +143,22 @@ final class EngineLogStore {
         // ever split into lines — leaving the Engine Logs view empty. Strip the CR so
         // lines break on the LF; this also makes a CRLF that straddles two reads split
         // cleanly, with no spurious blank line.
-        partial += chunk.replacingOccurrences(of: "\r", with: "")
+        let text = chunk.replacingOccurrences(of: "\r", with: "")
+        guard !text.isEmpty else { return }
+        partial += text
         while let nl = partial.firstIndex(of: "\n") {
             appendLine(String(partial[..<nl]))
             partial = String(partial[partial.index(after: nl)...])
         }
+        partialSince = .now
         scheduleFlush()
+    }
+
+    /// Move a non-empty `partial` into `pending` as a line of its own.
+    private func emitPartial() {
+        guard !partial.isEmpty else { return }
+        appendLine(partial)
+        partial = ""
     }
 
     private func appendLine(_ raw: String) {
@@ -131,17 +168,27 @@ final class EngineLogStore {
         nextID += 1
     }
 
-    private func scheduleFlush() {
+    private func scheduleFlush(after delay: Duration = partialHold) {
         guard !flushScheduled else { return }
         flushScheduled = true
-        Task { @MainActor in
-            try? await Task.sleep(for: .milliseconds(50))
-            self.flush()
+        Task { @MainActor [weak self] in
+            try? await Task.sleep(for: delay)
+            self?.flush()
         }
     }
 
     private func flush() {
         flushScheduled = false
+        if !partial.isEmpty {
+            // No LF yet. A prompt that has sat this long is never getting one; a line still
+            // arriving gets the rest of the hold before it is cut.
+            let quiet = ContinuousClock.now - partialSince
+            if quiet >= Self.partialHold {
+                emitPartial()
+            } else {
+                scheduleFlush(after: Self.partialHold - quiet)
+            }
+        }
         guard !pending.isEmpty else { return }
         lines.append(contentsOf: pending)
         pending.removeAll(keepingCapacity: true)

@@ -40,8 +40,16 @@ struct NewMachineSheet: View {
     @State private var dropTargeted = false
     @State private var creating = false
     @State private var folderWarning: String?
+    /// Free bytes on `draftFolder`'s volume, read off main per folder; nil until read. The
+    /// low-space warning compares it to the disk slider in the body, so moving the slider
+    /// re-reads nothing.
+    @State private var folderFreeBytes: Int64?
 
     private var panel: MachinePanel { controller.panel }
+
+    /// The names the list shows (a "Not found" row by its file name), for the default name
+    /// and the "Name in use." hint — `MachineOperations`' rule for a copy's name too.
+    private var listedNames: [String] { controller.listings.map(\.displayName) }
 
     enum ImportTarget { case image, folder }
 
@@ -99,9 +107,10 @@ struct NewMachineSheet: View {
         ) { result in
             guard case .success(let url) = result else { return }
             if importTarget == .folder { panel.draftFolder = url }
-            else { panel.useImage(url); panel.draftError = nil }
+            else { panel.useImage(url) }
         }
         .task(id: panel.draftFolder) { await refreshFolderWarning() }
+        .onChange(of: listedNames, initial: true) { _, names in panel.noteListedNames(names) }
         .interactiveDismissDisabled(creating)
     }
 
@@ -178,27 +187,28 @@ struct NewMachineSheet: View {
                               style: StrokeStyle(lineWidth: 1.5, dash: panel.draftImage == nil ? [5] : [])))
         .contentShape(Rectangle())
         .dropDestination(for: URL.self) { urls, _ in
-            guard let url = urls.first(where: Self.isDroppableImage) else { return false }
+            guard !creating, let url = urls.first(where: Self.isDroppableImage) else { return false }
             panel.useImage(url)
-            panel.draftError = nil
             return true
         } isTargeted: { dropTargeted = $0 }
     }
 
-    /// What the file importer offers for `source`.
+    /// What the file importer offers for `source`: ISOs and raw `.img` disks, never every
+    /// disk image (`.dmg`, `.sparseimage` can't boot a VM). `.img` shares its type with `.dmg`
+    /// (`com.apple.disk-image-udif`), so a `.dmg` stays pickable there — the panel's image
+    /// check (`InstallImage.problem`) then refuses it by its bytes.
     private static func imageTypes(_ source: MachinePanel.Source) -> [UTType] {
         switch source {
         case .ipsw:        return [.ipsw]
-        case .linuxISO:    return [.isoImage, .diskImage]
+        case .linuxISO:    return [.isoImage] + [UTType.rawDiskImage].compactMap { $0 }
         case .latestMacOS: return []
         }
     }
 
-    /// A drop takes anything either importer would, so it can switch the OS card.
+    /// A drop takes what either importer means to (`.iso`, `.img`, `.ipsw`), so it can switch
+    /// the OS card. By extension: a UTType match would let a `.dmg` in as an `.img`.
     private static func isDroppableImage(_ url: URL) -> Bool {
-        guard url.isFileURL, let type = UTType(filenameExtension: url.pathExtension) else { return false }
-        let accepted = imageTypes(.ipsw) + imageTypes(.linuxISO)
-        return accepted.contains { type.conforms(to: $0) }
+        url.isFileURL && ["iso", "img", "ipsw"].contains(url.pathExtension.lowercased())
     }
 
     // MARK: Location
@@ -212,24 +222,34 @@ struct NewMachineSheet: View {
                     .lineLimit(1).truncationMode(.middle)
                     .help(panel.draftFolder.path(percentEncoded: false))
             }
-            if let folderWarning {
-                Label(folderWarning, systemImage: "exclamationmark.triangle.fill")
+            ForEach([spaceWarning, folderWarning].compactMap { $0 }, id: \.self) { warning in
+                Label(warning, systemImage: "exclamationmark.triangle.fill")
                     .font(.caption)
                     .foregroundStyle(.orange)
             }
         }
     }
 
-    /// The volume check is a getattrlist on the folder's nearest existing ancestor — a
-    /// slow or stale network volume would hitch the UI, so it runs off the main actor.
+    /// Low free space for the chosen disk size. A warning, not a blocker: the disk is sparse.
+    private var spaceWarning: String? {
+        guard let folderFreeBytes else { return nil }
+        return MachinePanel.freeSpaceWarning(freeBytes: folderFreeBytes,
+                                             diskGiB: panel.draftDiskGiB)
+    }
+
+    /// The volume checks (clone support, free space) read the folder's nearest existing
+    /// ancestor — a slow or stale network volume would hitch the UI, so they run off the main
+    /// actor. A folder change clears the old figure first so a stale one is never shown.
     private func refreshFolderWarning() async {
         let folder = panel.draftFolder
-        let supportsCloning = await Task.detached(priority: .userInitiated) {
-            Storage.volumeSupportsCloning(folder)
+        folderFreeBytes = nil
+        let (supportsCloning, free) = await Task.detached(priority: .userInitiated) {
+            (Storage.volumeSupportsCloning(folder), Storage.volumeFreeBytes(at: folder))
         }.value
         guard !Task.isCancelled else { return }
         let warning = MachinePanel.folderWarning(supportsCloning: supportsCloning)
         if warning != folderWarning { folderWarning = warning }
+        folderFreeBytes = free
     }
 
     // MARK: Account (macOS)
@@ -258,7 +278,7 @@ struct NewMachineSheet: View {
     // MARK: Footer
 
     private var footer: some View {
-        let message = panel.draftError ?? panel.draftProblem
+        let message = panel.draftError ?? panel.draftProblem ?? panel.nameHint
         return VStack(alignment: .leading, spacing: 10) {
             // The line is reserved so the sheet doesn't jump as the user types.
             Text(message ?? " ")
@@ -342,5 +362,13 @@ extension MachinePanel {
     /// off-main `Storage.volumeSupportsCloning`.
     nonisolated static func folderWarning(supportsCloning: Bool) -> String? {
         supportsCloning ? nil : "No checkpoints on this volume."
+    }
+
+    /// The Location warning when a `diskGiB` disk would leave under 1 GB free
+    /// (`MachineStore.isFreeSpaceLow`). Short (§13).
+    nonisolated static func freeSpaceWarning(freeBytes: Int64, diskGiB: Int) -> String? {
+        let disk = UInt64(max(0, diskGiB)) * MachineSpec.gib
+        guard MachineStore.isFreeSpaceLow(freeBytes: freeBytes, diskBytes: disk) else { return nil }
+        return "Only \(max(0, freeBytes) >> 30) GB free."
     }
 }

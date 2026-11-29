@@ -97,8 +97,23 @@ import VeloxCore
         }
         let again = try? MachineOperations.duplicate(id: src.id)
         equal(again?.url.lastPathComponent, "Ubuntu Copy 2.veloxvm", "second copy gets a free name")
-        if let again, let s = try? again.loadSpec(),
-           let t = (try? MachineStore.delete(id: s.id)) ?? nil { try? fm.removeItem(at: t) }   // keep the user's Trash clean
+        equal((try? again?.loadSpec())?.name, "Ubuntu Copy 2", "second copy gets an unused VM name")
+
+        // A "Not found" row still holding the next free-on-disk path: Duplicate skips it
+        // instead of failing "share one bundle" after the copy.
+        if let again, let s = try? again.loadSpec() {
+            let parked = sandbox.appendingPathComponent("Parked-\(s.id).veloxvm", isDirectory: true)
+            try? fm.moveItem(at: again.url, to: parked)       // its row now reads Not found
+            let third = try? MachineOperations.duplicate(id: src.id)
+            check(third != nil, "duplicate beside a Not-found row succeeds")
+            equal(third?.url.lastPathComponent, "Ubuntu Copy 3.veloxvm", "…skipping the row's path")
+            equal((try? third?.loadSpec())?.name, "Ubuntu Copy 3", "…and its name")
+            if let third, let t = (try? third.loadSpec()).flatMap({ try? MachineStore.delete(id: $0.id) }) ?? nil {
+                try? fm.removeItem(at: t)
+            }
+            _ = try? MachineStore.remove(id: s.id)
+            try? fm.removeItem(at: parked)
+        }
     }
 
     // MARK: Disks
@@ -221,21 +236,30 @@ import VeloxCore
         let pre = try? MachineOperations.relocationPreflight(id: src.id, to: elsewhere)
         check(pre?.sameVolume == true && pre?.fits == true, "preflight: same volume is a rename")
 
+        // A "Not found" row already holds `Elsewhere/<name>.veloxvm`: the move takes the next
+        // name instead of failing validate after the rename (or a whole cross-volume copy).
+        let blockerSpec = spec("Blocker")
+        let blockerPath = elsewhere.appendingPathComponent(current.url.lastPathComponent, isDirectory: true)
+        _ = try? MachineStore.mutate { $0.machines.append(MachineEntry(id: blockerSpec.id, path: blockerPath.path)) }
+
         try? fm.createDirectory(at: current.checkpointsDirectory.appendingPathComponent("aaaa0001"),
                                 withIntermediateDirectories: true)
         try? Data("ckpt".utf8).write(to: current.checkpointsDirectory
             .appendingPathComponent("aaaa0001").appendingPathComponent("config.json"))
         let oldName = current.url.lastPathComponent
         let moved = try? MachineOperations.relocate(id: src.id, to: elsewhere)
-        check(moved != nil, "relocate (rename) succeeds")
+        check(moved != nil, "relocate (rename) succeeds beside a Not-found row")
         if let moved {
-            equal(moved.url.lastPathComponent, oldName, "relocate keeps the bundle name")
+            equal(moved.url.lastPathComponent,
+                  oldName.replacingOccurrences(of: ".veloxvm", with: " 2.veloxvm"),
+                  "relocate skips a listed path, keeping the bundle's name stem")
             check(!fm.fileExists(atPath: current.url.path), "old location is gone")
             equal(read(moved.diskURL(src.disks[0]), count: 8), "BOOTDISK", "disk moved intact")
             equal((try? MachineStore.load().entry(id: src.id)?.path), moved.url.path, "row repointed")
             check(MachineOperations.isTimeMachineExcluded(moved), "exclusion survives a rename")
             current = moved
         }
+        _ = try? MachineStore.remove(id: blockerSpec.id)
 
         // The copy path (another volume), forced on this one.
         let third = sandbox.appendingPathComponent("Third", isDirectory: true)
@@ -273,6 +297,36 @@ import VeloxCore
         try? fm.removeItem(at: current.checkpointsDirectory)
     }
 
+    // MARK: Copy cost (sparse vs not, largest file)
+    do {
+        let dir = sandbox.appendingPathComponent("Cost", isDirectory: true)
+        try? fm.createDirectory(at: dir, withIntermediateDirectories: true)
+        let disk = dir.appendingPathComponent("disk.img")
+        try? Storage.createBlankDisk(at: disk, bytes: 8 << 30)       // sparse: ~0 allocated
+        write("DATA", to: disk)
+        let apfs = Storage.VolumeFileLimits(supportsSparseFiles: true, maxFileSize: nil)
+        let exfat = Storage.VolumeFileLimits(supportsSparseFiles: false, maxFileSize: nil)
+        let fat32 = Storage.VolumeFileLimits(supportsSparseFiles: false, maxFileSize: (4 << 30) - 1)
+        let sparseCost = MachineOperations.copyCost([disk], limits: apfs)
+        check(sparseCost.bytes < 16 << 20 && !sparseCost.fileTooLarge, "copy cost: sparse volume pays allocated bytes")
+        let fullCost = MachineOperations.copyCost([disk], limits: exfat)
+        equal(fullCost.bytes, 8 << 30, "copy cost: a volume without sparse files pays the logical size")
+        check(!fullCost.fileTooLarge, "copy cost: no size limit, no refusal")
+        check(MachineOperations.copyCost([disk], limits: fat32).fileTooLarge,
+              "copy cost: an 8 GB disk can't go on FAT32")
+        let pre = MachineOperations.RelocationPreflight(sameVolume: false, bytesNeeded: 1, bytesAvailable: 10,
+                                                        fileTooLarge: true)
+        equal(pre.problem, MachineOperations.driveCantHoldDisks, "preflight refuses a too-large disk")
+        equal(MachineOperations.RelocationPreflight(sameVolume: false, bytesNeeded: 11, bytesAvailable: 10).problem,
+              MachineOperations.notEnoughSpace, "preflight refuses a copy that won't fit")
+        check(MachineOperations.RelocationPreflight(sameVolume: true, bytesNeeded: 11, bytesAvailable: 10).fits,
+              "preflight: a rename always fits")
+        let local = Storage.volumeFileLimits(at: dir)
+        check(local.supportsSparseFiles && local.canHold(fileOfSize: 8 << 30),
+              "the sandbox's APFS volume reports sparse files and no small size limit")
+        try? fm.removeItem(at: dir)
+    }
+
     // MARK: Add existing
     do {
         let outside = sandbox.appendingPathComponent("Outside", isDirectory: true)
@@ -296,11 +350,40 @@ import VeloxCore
         equal((try? MachineStore.load().entry(id: looseSpec.id)?.path), movedURL.standardizedFileURL.path,
               "add existing repoints a moved VM")
 
+        // The listed bundle is on an unplugged drive: a bundle found elsewhere may be a Finder
+        // copy, so it is not silently repointed.
+        let unplugged = URL(fileURLWithPath: "/Volumes/VeloxSelfTestUnplugged-\(UUID().uuidString)")
+            .appendingPathComponent("Loose.veloxvm", isDirectory: true)
+        _ = try? MachineStore.mutate { m in
+            if let i = m.machines.firstIndex(where: { $0.id == looseSpec.id }) { m.machines[i].path = unplugged.path }
+        }
+        if case .listedElsewhereUnreachable(_, let path) = try? MachineOperations.inspectExisting(at: movedURL) {
+            equal(path, unplugged.path, "an unplugged listed bundle inspects as unreachable")
+        } else { check(false, "an unplugged listed bundle inspects as unreachable") }
+        equal(fails { try MachineOperations.addExisting(at: movedURL) }, MachineOperations.listedOnUnmountedDisk,
+              "an unreachable listed bundle is not repointed without consent")
+        equal((try? MachineStore.load().entry(id: looseSpec.id)?.path), unplugged.path, "row kept on refusal")
+        _ = try? MachineOperations.addExisting(at: movedURL, replacingUnreachable: true)
+        equal((try? MachineStore.load().entry(id: looseSpec.id)?.path), movedURL.standardizedFileURL.path,
+              "consent repoints an unreachable row")
+
+        // The volume check itself, against a stand-in /Volumes.
+        let vols = sandbox.appendingPathComponent("Vols", isDirectory: true)
+        try? fm.createDirectory(at: vols.appendingPathComponent("Stale"), withIntermediateDirectories: true)
+        check(MachineOperations.isOnUnmountedVolume(vols.appendingPathComponent("Gone/A.veloxvm"), volumesRoot: vols),
+              "a missing volume folder is unmounted")
+        check(MachineOperations.isOnUnmountedVolume(vols.appendingPathComponent("Stale/A.veloxvm"), volumesRoot: vols),
+              "a stale mount-point folder is unmounted")
+        check(!MachineOperations.isOnUnmountedVolume(sandbox.appendingPathComponent("A.veloxvm"), volumesRoot: vols),
+              "a path outside the volumes root is on a mounted volume")
+        check(!MachineOperations.isOnUnmountedVolume(vols, volumesRoot: vols), "the volumes root itself is mounted")
+
         // A Finder copy: same id, both present.
         let copyURL = sandbox.appendingPathComponent("FinderCopy.veloxvm", isDirectory: true)
         try? fm.copyItem(at: movedURL, to: copyURL)
-        if case .copyOfListed(_, let listed) = try? MachineOperations.inspectExisting(at: copyURL) {
+        if case .copyOfListed(_, let listed, let suspended) = try? MachineOperations.inspectExisting(at: copyURL) {
             equal(listed, "Loose", "a Finder copy is recognised")
+            check(!suspended, "…and reads as not suspended")
         } else { check(false, "a Finder copy is recognised") }
         equal(fails { try MachineOperations.addExisting(at: copyURL) }, MachineStore.alreadyListed,
               "a copy needs asCopy")
@@ -313,14 +396,22 @@ import VeloxCore
         try? fm.createDirectory(at: copyBundle.checkpointsDirectory
             .appendingPathComponent("bbbb0001.tmp"), withIntermediateDirectories: true)
         try? Data("state".utf8).write(to: MachineBundle(url: copyURL).savedStateURL)
-        let fresh = try? MachineOperations.addExisting(at: copyURL, asCopy: true)
+        if case .copyOfListed(_, _, let suspended) = try? MachineOperations.inspectExisting(at: copyURL) {
+            check(suspended, "a suspended Finder copy says so (the GUI warns before discarding)")
+        } else { check(false, "a suspended Finder copy is recognised") }
+        equal(fails { try MachineOperations.addExisting(at: copyURL, asCopy: true) },
+              "VM is suspended. Try again.", "asCopy never discards a saved state without consent")
+        check(MachineBundle(url: copyURL).hasSavedState, "…and keeps it")
+        equal((try? MachineBundle(url: copyURL).loadSpec())?.id, looseSpec.id, "…and the old identity")
+        let fresh = try? MachineOperations.addExisting(at: copyURL, asCopy: true, discardingSavedState: true)
         check(fresh != nil && fresh?.id != looseSpec.id, "asCopy lists it under a new id")
         if let fresh {
             check(fresh.network.macAddress != looseSpec.network.macAddress, "asCopy mints a new MAC")
             check(fresh.identity.machineIdentifier != looseSpec.identity.machineIdentifier,
                   "asCopy mints a new machine identifier")
             equal(fresh.disks.map(\.id), looseSpec.disks.map(\.id), "asCopy keeps disk ids (same files)")
-            check(!MachineBundle(url: copyURL).hasSavedState, "asCopy discards the saved state")
+            check(!MachineBundle(url: copyURL).hasSavedState, "asCopy with consent discards the saved state")
+            equal(fresh.name, "Loose 2", "asCopy names the copy apart from the listed VM")
         }
         let notBundle = sandbox.appendingPathComponent("Plain", isDirectory: true)
         try? fm.createDirectory(at: notBundle, withIntermediateDirectories: true)

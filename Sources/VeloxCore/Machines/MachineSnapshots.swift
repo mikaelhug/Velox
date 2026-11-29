@@ -17,6 +17,8 @@ extension CheckpointKind: Codable {}
 ///   AuxiliaryStorage       macOS guests (it is the NVRAM — S2b: belongs in the checkpoint)
 ///   NVRAM                  Linux guests (EFI variable store), when present
 ///   State.vzvmsave         `.live` only: the saved RAM, paired with exactly these disks
+///   Media.json             `.live` only, when the save detached USB media: re-attached on
+///                          every resume from this state (the restore config never has it, S2)
 ///   Thumbnail.png          optional, written by the GUI
 /// ```
 ///
@@ -71,6 +73,9 @@ public struct CheckpointLayout: Sendable, Equatable {
     /// The saved RAM of a `.live` checkpoint. Reusable: reverting restores it and keeps it.
     public var stateURL: URL { directory.appendingPathComponent("State.vzvmsave") }
     public var thumbnailURL: URL { bundle.thumbnailURL }
+    /// The USB media the `.live` state's save detached (the bundle's `Media.json` name: it is
+    /// the same record, for this checkpoint's state). Reusable like `stateURL`.
+    public var mediaURL: URL { bundle.hotPluggedMediaURL }
 }
 
 extension MachineBundle {
@@ -178,6 +183,9 @@ public enum MachineSnapshots {
         public var stateURL: URL { staging.directory.appendingPathComponent("State-saving.vzvmsave") }
         /// Optional: the GUI may write a PNG here any time before `commit()`.
         public var thumbnailURL: URL { staging.thumbnailURL }
+        /// `.live` only: where the caller records the USB media its save detaches, before the
+        /// save. `commit()` publishes it with the folder; a revert re-attaches it on resume.
+        public var mediaURL: URL { staging.mediaURL }
 
         /// Clone every disk, aux storage / NVRAM and `config.json` into the staging folder.
         /// **Call with the VM paused or stopped** — pause + clone is what makes the copy
@@ -315,6 +323,12 @@ public enum MachineSnapshots {
             if let savedState {
                 // A clone, never a move: the suspended state stays for the next Start.
                 try clone(savedState, to: pending.stateURL, flush: .after)
+                // The media its Suspend detached belongs to that state, so to this copy too.
+                // A small cache-grade record (losing it only means no re-attach), copied.
+                let fm = FileManager.default
+                if fm.fileExists(atPath: bundle.hotPluggedMediaURL.path) {
+                    try fm.copyItem(at: bundle.hotPluggedMediaURL, to: pending.mediaURL)
+                }
             }
             try pending.captureDisks()
             copyThumbnail(from: bundle.thumbnailURL, to: pending.thumbnailURL)
@@ -391,6 +405,9 @@ public enum MachineSnapshots {
         /// Restore from this, then resume. `nil` → cold boot. Never unlink it: checkpoint
         /// states are reusable (S2b reverted twice from one).
         public let restoreStateURL: URL?
+        /// The USB media to re-attach after resuming from `restoreStateURL` (may not exist:
+        /// nothing was attached). Nil exactly when `restoreStateURL` is. Never unlinked either.
+        public let restoreMediaURL: URL?
         /// A `.live` checkpoint whose state no longer fits this build's hardware (fingerprint
         /// mismatch): cold boot with a short notice.
         public let stateMismatch: Bool
@@ -544,6 +561,7 @@ public enum MachineSnapshots {
                  + (fits ? " (live)" : ""))
         return RevertOutcome(checkpoint: meta, spec: spec,
                              restoreStateURL: fits ? layout.stateURL : nil,
+                             restoreMediaURL: fits ? layout.mediaURL : nil,
                              stateMismatch: hasState && !fits)
     }
 
@@ -632,6 +650,44 @@ public enum MachineSnapshots {
             removed = true
         }
         if removed { Storage.fsyncDirectory(bundle.url) }
+    }
+
+    // MARK: First boot
+
+    /// Whether `spec`'s VM has now provably booted a guest, so `firstBootedAt` may be stamped
+    /// (`MachineConfigurationBuilder.bootISO`'s "fail loudly before the first boot" ends then).
+    /// - macOS: a VZ start (`started`). Nothing boots a macOS VM before its install completed.
+    /// - Linux: a disk holds data (`diskHoldsData`). A VZ start alone proves nothing: a run that
+    ///   never left the EFI firmware (a non-bootable ISO, a Secure Boot refusal) starts too.
+    ///   A blank disk is sparse (`Storage.createBlankDisk`) — growing it allocates nothing — so
+    ///   allocated blocks mean a guest wrote it, or an imported disk came with an OS.
+    /// Decided on events only: at a boot (before the hardware is built, from what earlier runs
+    /// left) and when a run ends — never polled.
+    public static func provesFirstBoot(_ spec: MachineSpec, started: Bool, diskHoldsData: Bool) -> Bool {
+        guard spec.firstBootedAt == nil else { return false }
+        switch spec.guest {
+        case .macOS: return started
+        case .linux: return diskHoldsData
+        }
+    }
+
+    /// Whether any of `spec`'s disks has allocated blocks (`provesFirstBoot`). One `stat` each.
+    public static func diskHoldsData(_ bundle: MachineBundle, spec: MachineSpec) -> Bool {
+        spec.disks.contains { disk in
+            var st = stat()
+            return stat(bundle.diskURL(disk).path, &st) == 0 && st.st_blocks > 0
+        }
+    }
+
+    /// Stamp `firstBootedAt` (only that field, under `config.lock`) when the bundle proves a
+    /// boot (`provesFirstBoot` with `started: false` — a run that ended, or the next boot).
+    /// Returns the written spec, or nil when nothing was stamped.
+    @discardableResult
+    public static func recordFirstBootIfProven(_ bundle: MachineBundle, at date: Date = Date()) -> MachineSpec? {
+        guard let spec = try? bundle.loadSpec(),
+              provesFirstBoot(spec, started: false, diskHoldsData: diskHoldsData(bundle, spec: spec))
+        else { return nil }
+        return try? bundle.updateSpec { if $0.firstBootedAt == nil { $0.firstBootedAt = date } }
     }
 
     // MARK: Helpers

@@ -9,6 +9,9 @@ final class PromptState<Prompt: Equatable> {
     private(set) var prompt: Prompt?
     var text = ""
     var error: String?
+    /// Failures of background work (`report`) that arrived while a prompt was up: shown once
+    /// it closes, never over it — the prompt and its draft belong to the user.
+    @ObservationIgnored private var held: [String] = []
 
     func show(_ prompt: Prompt, text: String = "") {
         self.prompt = prompt
@@ -18,6 +21,25 @@ final class PromptState<Prompt: Equatable> {
     func clear() {
         prompt = nil
         text = ""
+        guard !held.isEmpty else { return }
+        let messages = held
+        held = []
+        Task { @MainActor [weak self] in
+            try? await Task.sleep(for: promptErrorPresentationDelay)
+            for message in messages { self?.present(message) }
+        }
+    }
+
+    /// Report a failure of work no prompt on screen started (a Duplicate, Move or Add Existing
+    /// running in the background). Leaves an open prompt alone and shows the error after it.
+    func report(_ message: String) {
+        if prompt == nil { present(message) } else { held.append(message) }
+    }
+
+    /// Show `message`, beside an error already on screen rather than over it.
+    func present(_ message: String) {
+        guard let shown = error, shown != message else { error = message; return }
+        error = shown + "\n" + message
     }
 }
 
@@ -56,12 +78,18 @@ extension PromptPanel {
 
     func dismiss() { prompts.clear() }
 
-    /// Dismiss the current prompt and report a failure once it is off screen.
+    /// Dismiss the current prompt and report a failure once it is off screen. Only for a
+    /// failure the prompt on screen raised (from its own button); background work reports
+    /// through `report(_:)`, which never closes a prompt it didn't open.
     func fail(_ message: String) {
         dismiss()
         Task { @MainActor [prompts] in
             try? await Task.sleep(for: promptErrorPresentationDelay)
-            prompts.error = message
+            prompts.present(message)
         }
     }
+
+    /// A background job's failure: shown now when no prompt is up, else once it closes. The
+    /// prompt and any draft in it are left untouched.
+    func report(_ message: String) { prompts.report(message) }
 }

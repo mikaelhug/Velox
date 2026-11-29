@@ -84,6 +84,9 @@ final class AppTerminationDelegate: NSObject, NSApplicationDelegate {
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         AppPresence.installObservers()
+        // Before anything can post: a notification posted while Velox is frontmost (the
+        // background notice at ⌘Q, a crash alert) is dropped without a delegate.
+        NotificationPresenter.install()
         // VMs a logout or update suspended come back by themselves (nothing to do — and no
         // manifest read — when none did).
         if let machines = Self.machines {

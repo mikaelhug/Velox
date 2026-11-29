@@ -39,6 +39,9 @@ enum MachineScreenOverlay: Equatable {
     case paused
     /// Live, but the screen couldn't be bound: Retry instead of an endless spinner.
     case noScreen
+    /// Still up after a start or install that failed and couldn't power it off
+    /// (`MachineSession.runUnresponsive`): no boot to show, so Force Stop, never "Starting…".
+    case unresponsive
     /// The bundle is gone (unplugged drive, deleted outside Velox).
     case missing
     /// Another process holds `run.lock`.
@@ -50,9 +53,15 @@ enum MachineScreenOverlay: Equatable {
         if !session.bundleExists { return .missing }
         let label = MachineStatus.vm(session).text
         if let activity = session.activity {
-            // A live checkpoint holds the guest paused for its save; a revert replaces it.
-            return .progress(label, blocking: activity == .reverting || session.isLive)
+            // A live checkpoint holds the guest paused for its save; a revert replaces it. Its
+            // commit runs with the guest resumed: a capsule over the live screen.
+            switch activity {
+            case .reverting: return .progress(label, blocking: true)
+            case .checkpointing: return .progress(label, blocking: session.isLive)
+            case .committing: return .progress(label, blocking: false)
+            }
         }
+        if session.runUnresponsive { return .unresponsive }
         switch session.state {
         case .stopped, .suspended:
             if session.lockedElsewhere { return .elsewhere }
@@ -81,7 +90,10 @@ struct MachineWindowHost: View {
     var body: some View {
         Group {
             if let session = machines.session(target.machineID) {
+                // Identity is the session object, not its id: a VM removed and added back
+                // (same id, new session) gets a fresh screen, adaptor and dialogs.
                 MachineWindowContent(session: session)
+                    .id(ObjectIdentifier(session))
             } else if let listing = machines.listing(target.machineID) {
                 // Listed, but its config can't be read: say why, and the ways out.
                 let status = MachineStatus.vm(listing, nil)
@@ -138,8 +150,10 @@ private struct MachineWindowContent: View {
 
     init(session: MachineSession) {
         self.session = session
-        _screen = State(initialValue: MachineScreen(machineID: session.id,
-                                                    thumbnailURL: session.bundle.thumbnailURL))
+        let fallback = session.bundle.thumbnailURL
+        _screen = State(initialValue: MachineScreen(machineID: session.id) { [weak session] in
+            session?.bundle.thumbnailURL ?? fallback
+        })
     }
 
     enum MediaOp {
@@ -175,12 +189,23 @@ private struct MachineWindowContent: View {
         .resolve(session, hasScreen: adaptor != nil, screenFailed: screenFailed)
     }
 
+    /// The live screen has the keyboard: nothing covers it but a small capsule. A paused VM,
+    /// a blocking save or any card gets neither the keys nor ⌘-Tab.
+    private var screenTakesInput: Bool {
+        switch overlay {
+        case .none: return true
+        case .progress(_, let blocking): return !blocking
+        default: return false
+        }
+    }
+
     var body: some View {
         ZStack {
             Color.black
             if let adaptor {
                 MachineDisplayView(adaptor: adaptor, generation: adaptorGeneration,
-                                   capturesSystemKeys: session.spec.capturesSystemKeys,
+                                   capturesSystemKeys: session.spec.capturesSystemKeys && screenTakesInput,
+                                   interactive: screenTakesInput,
                                    autoResize: session.spec.display.autoResize,
                                    screen: screen, onFocus: systemKeysFocused)
                     .opacity(dimsScreen ? 0.35 : 1)
@@ -213,6 +238,8 @@ private struct MachineWindowContent: View {
         } message: { _ in
             Text("Also removed from later boots.")
         }
+        // A confirmation belongs to the boot it was asked in: never confirm it against the next.
+        .onChange(of: session.startedAt) { confirmEject = nil }
         .usbDetachConfirmation($confirmDetach, from: session)
         .checkpointsSheet($checkpointsFor)
         .sheet(isPresented: $showingConsole) { MachineConsoleSheet(store: session.console) }
@@ -367,13 +394,23 @@ private struct MachineWindowContent: View {
                     .buttonStyle(.glassProminent)
                     .controlSize(.large)
             }
+        case .unresponsive:
+            OverlayCard {
+                Label("Not Responding", systemImage: "exclamationmark.triangle")
+                    .font(.title3.weight(.semibold))
+                Button("Force Stop…", systemImage: "stop.fill") { powerPrompt = .forceStop(session) }
+                    .buttonStyle(.glassProminent)
+                    .controlSize(.large)
+                    .disabled(!caps.forceStop.isAllowed)
+                    .help(caps.forceStop.reason ?? "Force Stop")
+            }
         case .missing:
             ContentUnavailableView {
                 Label("Not Found", systemImage: "externaldrive.badge.questionmark")
             } description: {
                 Text("VM files are missing.")
             } actions: {
-                Button("Check Again") { session.refreshBundleFacts() }
+                Button("Check Again", action: checkAgain)
                 if caps.removeFromList.isAllowed, session.controller != nil {
                     Button("Remove from List…") { confirmRemove = true }
                 }
@@ -388,8 +425,18 @@ private struct MachineWindowContent: View {
             } description: {
                 Text("Open in another app.")
             } actions: {
-                Button("Check Again") { session.refreshBundleFacts() }
+                Button("Check Again", action: checkAgain)
             }
+        }
+    }
+
+    /// Re-read through the controller, so the table's row and this window agree; a session
+    /// with no controller refreshes only itself.
+    private func checkAgain() {
+        if let controller = session.controller {
+            Task { await controller.reload(refreshingFacts: true) }
+        } else {
+            session.refreshBundleFacts()
         }
     }
 

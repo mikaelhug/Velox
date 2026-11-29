@@ -57,7 +57,8 @@ public enum MachineOperations {
     /// NVRAM, the thumbnail. Not copied: checkpoints, a saved state (refused), logs, locks.
     ///
     /// - Parameters:
-    ///   - name: the copy's name; default `duplicateName(for:)`.
+    ///   - name: the copy's name; default `duplicateName(for:)`, made unused among the listed
+    ///     VMs (`MachineStore.unusedName`: "Ubuntu Copy 2" beside "Ubuntu Copy").
     ///   - directory: where the copy goes; default the source's folder.
     /// - Returns: the new bundle (already in the manifest).
     /// - Throws: `.machineInUse` while it runs; "Resume and shut down first." when suspended;
@@ -71,14 +72,19 @@ public enum MachineOperations {
         guard !source.hasSavedState else { throw VeloxError.machine("Resume and shut down first.") }
         try MachineSnapshots.refusePendingRevert(source)
 
-        let copy = spec.duplicated(name: name ?? duplicateName(for: spec.name))
+        let manifest = try MachineStore.load()
+        let copy = spec.duplicated(name: name ?? MachineStore.unusedName(
+            duplicateName(for: spec.name), among: listedNames(manifest)))
         try copy.validate()
 
         // (source file, destination file) pairs, disks first.
         let fm = FileManager.default
         let dir = (directory ?? source.url.deletingLastPathComponent()).standardizedFileURL
         try fm.createDirectory(at: dir, withIntermediateDirectories: true)
-        let target = MachineBundle(url: MachineBundle.availableURL(for: copy.name, in: dir))
+        // Skip every listed path, not only what is on disk: a "Not found" row still holds its
+        // path, and `MachineStore.validate` (the final guard) would refuse the row after the copy.
+        let target = MachineBundle(url: MachineBundle.availableURL(
+            for: copy.name, in: dir, taken: listedPaths(manifest)))
 
         var files: [(URL, URL)] = []
         for (old, new) in zip(spec.disks, copy.disks) {
@@ -93,7 +99,7 @@ public enum MachineOperations {
         }
 
         if !isInstantCopy(from: source.url, into: dir) {
-            try requireSpace(allocatedBytes(files.map(\.0)), at: dir)
+            try requireRoom(for: files.map(\.0), at: dir)
         }
 
         // A new folder only (no intermediates), so a failure removes exactly what we made.
@@ -131,25 +137,46 @@ public enum MachineOperations {
     public struct RelocationPreflight: Sendable, Equatable {
         /// Same volume: an instant rename that needs no space.
         public let sameVolume: Bool
-        /// Allocated bytes a copy writes (0 for a rename). Checkpoint clones lose their
+        /// Bytes a copy writes (0 for a rename): allocated bytes on a volume with sparse files,
+        /// logical sizes on one without (FAT32, exFAT, HFS+). Checkpoint clones lose their
         /// sharing on another volume, so this can exceed what the bundle uses now.
         public let bytesNeeded: Int64
         /// Free space on the destination volume.
         public let bytesAvailable: Int64
+        /// A file of the bundle is larger than the destination volume's largest file (FAT32).
+        public let fileTooLarge: Bool
 
-        public var fits: Bool { sameVolume || bytesNeeded <= bytesAvailable }
+        public init(sameVolume: Bool, bytesNeeded: Int64, bytesAvailable: Int64,
+                    fileTooLarge: Bool = false) {
+            self.sameVolume = sameVolume
+            self.bytesNeeded = bytesNeeded
+            self.bytesAvailable = bytesAvailable
+            self.fileTooLarge = fileTooLarge
+        }
+
+        public var fits: Bool { problem == nil }
+
+        /// Why the copy can't run, or nil. Short (§13).
+        public var problem: String? {
+            if sameVolume { return nil }
+            if fileTooLarge { return MachineOperations.driveCantHoldDisks }
+            return bytesNeeded <= bytesAvailable ? nil : MachineOperations.notEnoughSpace
+        }
     }
 
     public static func relocationPreflight(id: String, to directory: URL) throws -> RelocationPreflight {
         let (bundle, _) = try resolve(id)
         let dir = directory.standardizedFileURL
         let same = Storage.isSameVolume(bundle.url, directory: dir)
-        return RelocationPreflight(
-            sameVolume: same,
-            bytesNeeded: same ? 0 : allocatedBytes(treeFiles(bundle.url).map {
-                bundle.url.appendingPathComponent($0)
-            }),
-            bytesAvailable: Storage.volumeFreeBytes(at: dir))
+        guard !same else {
+            return RelocationPreflight(sameVolume: true, bytesNeeded: 0,
+                                       bytesAvailable: Storage.volumeFreeBytes(at: dir))
+        }
+        let cost = copyCost(treeFiles(bundle.url).map { bundle.url.appendingPathComponent($0) },
+                            limits: Storage.volumeFileLimits(at: dir))
+        return RelocationPreflight(sameVolume: false, bytesNeeded: cost.bytes,
+                                   bytesAvailable: Storage.volumeFreeBytes(at: dir),
+                                   fileTooLarge: cost.fileTooLarge)
     }
 
     /// Move a **powered-off** VM's whole bundle into `directory` (checkpoints and a saved
@@ -189,8 +216,12 @@ public enum MachineOperations {
         defer { configLock.release() }
         let spec = try bundle.loadSpec()
         try fm.createDirectory(at: dir, withIntermediateDirectories: true)
+        // Every other listed path counts as taken (a "Not found" row may hold the free-on-disk
+        // name): finding that out at `updatePath`'s validate would throw away a full copy.
+        let others = try MachineStore.load().machines.filter { $0.id != id }
         let target = MachineBundle(url: MachineBundle.availableURL(
-            fileName: bundle.url.deletingPathExtension().lastPathComponent, in: dir))
+            fileName: bundle.url.deletingPathExtension().lastPathComponent, in: dir,
+            taken: Set(others.map { Paths.comparablePath($0.bundle.url) })))
 
         if Storage.isSameVolume(bundle.url, directory: dir) && !forceCopy {
             guard rename(bundle.url.path, target.url.path) == 0 else {
@@ -214,7 +245,7 @@ public enum MachineOperations {
         let checkpointsLock = try MachineSnapshots.checkpointsLock(bundle)
         defer { checkpointsLock.release() }
         let files = treeFiles(bundle.url)
-        try requireSpace(allocatedBytes(files.map { bundle.url.appendingPathComponent($0) }), at: dir)
+        try requireRoom(for: files.map { bundle.url.appendingPathComponent($0) }, at: dir)
         let staging = dir.appendingPathComponent(".\(target.url.lastPathComponent).tmp",
                                                  isDirectory: true)
         try? fm.removeItem(at: staging)
@@ -411,12 +442,19 @@ public enum MachineOperations {
         case new(MachineSpec)
         /// Already listed at this path.
         case alreadyListed(MachineSpec)
-        /// Listed elsewhere, and that row's bundle is gone or no longer this VM: the user moved
-        /// it. Add repoints the row.
+        /// Listed elsewhere, and that row's bundle is gone (on a mounted volume) or no longer
+        /// this VM: the user moved it. Add repoints the row.
         case moved(MachineSpec)
+        /// Listed elsewhere, on a volume that is not mounted (an unplugged drive): the listed
+        /// bundle may be fine, and this one a Finder copy. Repointing needs the user's consent
+        /// (`addExisting(at:replacingUnreachable: true)`), or the real bundle would later be
+        /// re-identified as a copy when its drive comes back.
+        case listedElsewhereUnreachable(MachineSpec, listedPath: String)
         /// Another listed bundle has the same id: this is a Finder copy. Adding it needs a new
         /// identity (`addExisting(at:asCopy: true)`), or both would share a MAC and identifier.
-        case copyOfListed(MachineSpec, listedName: String)
+        /// `hasSavedState`: the copy is suspended, and the new identity discards that state —
+        /// the GUI must say so and pass `discardingSavedState: true`.
+        case copyOfListed(MachineSpec, listedName: String, hasSavedState: Bool)
     }
 
     public static func inspectExisting(at url: URL) throws -> ExistingBundleStatus {
@@ -427,22 +465,47 @@ public enum MachineOperations {
             return .alreadyListed(spec)
         }
         guard let listed = try? entry.bundle.loadSpec(), listed.id == spec.id else {
+            if isOnUnmountedVolume(entry.bundle.url) {
+                return .listedElsewhereUnreachable(spec, listedPath: entry.bundle.url.path)
+            }
             return .moved(spec)
         }
-        return .copyOfListed(spec, listedName: listed.name)
+        return .copyOfListed(spec, listedName: listed.name, hasSavedState: bundle.hasSavedState)
+    }
+
+    /// Whether `url` lives under `volumesRoot/<name>` and that volume is not mounted: the
+    /// folder is missing, or it is a stale empty mount-point folder (same device as its
+    /// parent). A path outside `volumesRoot` is on the boot volume, which is always mounted.
+    public static func isOnUnmountedVolume(_ url: URL,
+                                           volumesRoot: URL = URL(fileURLWithPath: "/Volumes")) -> Bool {
+        let root = volumesRoot.standardizedFileURL.pathComponents
+        let parts = url.standardizedFileURL.pathComponents
+        guard parts.count > root.count, Array(parts.prefix(root.count)) == root else { return false }
+        let mountPoint = volumesRoot.standardizedFileURL.appendingPathComponent(parts[root.count])
+        var point = stat(), parent = stat()
+        // stat follows symlinks: `/Volumes/Macintosh HD` → `/` is a mount point.
+        guard stat(mountPoint.path, &point) == 0 else { return true }
+        guard stat(volumesRoot.path, &parent) == 0 else { return false }
+        return point.st_dev == parent.st_dev
     }
 
     /// Add an existing `.veloxvm` (Open…, drag-in, double-click in Finder) to the list.
     ///
     /// - `.new` → listed. `.moved` → the row is repointed here. `.alreadyListed` → no-op.
+    /// - `.listedElsewhereUnreachable` → throws unless `replacingUnreachable` (the user agreed
+    ///   to use this bundle instead of the one on the disconnected drive), which repoints.
     /// - `.copyOfListed` → throws `MachineStore.alreadyListed` unless `asCopy`, which first gives this
-    ///   bundle a new id, MAC and machine identifier (disk ids and files kept) and discards its
-    ///   saved state. Refused when it has checkpoints: each carries the old identity's
+    ///   bundle a new id, MAC and machine identifier (disk ids and files kept) and a name unused
+    ///   among the listed VMs. A saved state is discarded only with `discardingSavedState`
+    ///   (the user confirmed "Discards the suspended state."); otherwise a suspended copy
+    ///   throws. Refused when it has checkpoints: each carries the old identity's
     ///   `config.json`, and a revert would bring it back — use Duplicate on the original.
     ///
     /// Returns the spec as listed.
     @discardableResult
-    public static func addExisting(at url: URL, asCopy: Bool = false) throws -> MachineSpec {
+    public static func addExisting(at url: URL, asCopy: Bool = false,
+                                   replacingUnreachable: Bool = false,
+                                   discardingSavedState: Bool = false) throws -> MachineSpec {
         let bundle = MachineBundle(url: url)
         switch try inspectExisting(at: url) {
         case .new(let spec):
@@ -452,7 +515,11 @@ public enum MachineOperations {
         case .moved(let spec):
             try MachineStore.updatePath(id: spec.id, to: bundle.url)
             return spec
-        case .copyOfListed(let spec, _):
+        case .listedElsewhereUnreachable(let spec, _):
+            guard replacingUnreachable else { throw VeloxError.machine(listedOnUnmountedDisk) }
+            try MachineStore.updatePath(id: spec.id, to: bundle.url)
+            return spec
+        case .copyOfListed(let spec, _, _):
             guard asCopy else { throw VeloxError.machine(MachineStore.alreadyListed) }
             let lock = try bundle.acquireRunLock(name: spec.name)
             defer { lock.release() }
@@ -460,20 +527,26 @@ public enum MachineOperations {
                 throw VeloxError.machine("Has checkpoints. Use Duplicate.")
             }
             try MachineSnapshots.refusePendingRevert(bundle)
+            // Two VMs sharing a name would share a DNS label (only one answers by name).
+            let names = listedNames(try MachineStore.load())
             // Re-identify the spec as it is *now*, under config.lock (§14): the one inspected
             // above predates the run lock.
             try bundle.updateSpec { current in
                 guard current.id == spec.id else { throw VeloxError.machine("VM changed. Try again.") }
-                var fresh = current.duplicated(name: current.name)
+                var fresh = current.duplicated(name: MachineStore.unusedName(current.name, among: names))
                 fresh.disks = current.disks          // same files, same ids
                 fresh.created = current.created
                 fresh.lastBooted = current.lastBooted
-                try discardSavedStateIfAllowed(bundle, true)
+                try fresh.validate()
+                try discardSavedStateIfAllowed(bundle, discardingSavedState)
                 current = fresh
             }
             return try MachineStore.register(bundleAt: bundle.url)
         }
     }
+
+    /// `addExisting` refused to repoint a row whose drive is unplugged without consent.
+    public static let listedOnUnmountedDisk = "Listed on a disk that isn't connected."
 
     // MARK: - Internals
 
@@ -548,14 +621,47 @@ public enum MachineOperations {
         }
     }
 
-    private static func allocatedBytes(_ files: [URL]) -> Int64 {
-        files.reduce(Int64(0)) { $0 + Storage.allocatedBytes($1) }
+    /// The names the list shows (`MachineListing.displayName`: a "Not found" row by its
+    /// bundle's file name), for `MachineStore.unusedName` — the New VM sheet's rule too.
+    private static func listedNames(_ manifest: MachineManifest) -> [String] {
+        MachineStore.listings(manifest).map(\.displayName)
+    }
+
+    /// Every listed bundle's `Paths.comparablePath`, for `MachineBundle.availableURL`'s `taken`.
+    private static func listedPaths(_ manifest: MachineManifest) -> Set<String> {
+        Set(manifest.machines.map { Paths.comparablePath($0.bundle.url) })
+    }
+
+    public static let notEnoughSpace = "Not enough disk space."
+    public static let driveCantHoldDisks = "Drive can't hold VM disks."
+
+    /// What copying `files` onto a volume with `limits` costs: bytes written (allocated with
+    /// sparse files, logical without — a sparse 64 GB disk costs 64 GB on exFAT), and whether
+    /// any file is larger than the volume's largest file (a 64 GB disk on FAT32).
+    public static func copyCost(_ files: [URL], limits: Storage.VolumeFileLimits)
+        -> (bytes: Int64, fileTooLarge: Bool) {
+        var bytes: Int64 = 0
+        var tooLarge = false
+        for file in files {
+            bytes = bytes.addingReportingOverflow(limits.bytesNeeded(for: file)).partialValue
+            if !limits.canHold(fileOfSize: Storage.logicalBytes(file)) { tooLarge = true }
+        }
+        return (bytes, tooLarge)
+    }
+
+    /// Refuse a cross-volume copy of `files` into `directory` that can't complete — before a
+    /// byte is written, so it never fills the drive and fails mid-copy.
+    private static func requireRoom(for files: [URL], at directory: URL) throws {
+        let cost = copyCost(files, limits: Storage.volumeFileLimits(at: directory))
+        guard !cost.fileTooLarge else { throw VeloxError.machine(driveCantHoldDisks) }
+        try requireSpace(cost.bytes, at: directory)
     }
 
     /// 1 GiB of headroom on top: filling a volume to the last byte breaks everything on it.
     private static func requireSpace(_ bytes: Int64, at directory: URL) throws {
-        guard bytes + (1 << 30) <= Storage.volumeFreeBytes(at: directory) else {
-            throw VeloxError.machine("Not enough disk space.")
+        let needed = bytes.addingReportingOverflow(1 << 30)
+        guard !needed.overflow, needed.partialValue <= Storage.volumeFreeBytes(at: directory) else {
+            throw VeloxError.machine(notEnoughSpace)
         }
     }
 }

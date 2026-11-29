@@ -57,10 +57,30 @@ final class MachinePanel: PromptPanel {
     /// A rejected submit, shown inside the sheet (keeps what was typed).
     var draftError: String?
 
+    /// `draftImage` as last checked off main (`InstallImage.problem`): the image the check
+    /// ran on and what it found. Create waits for the check of the image now chosen.
+    private(set) var checkedImage: URL?
+    private(set) var imageProblem: String?
+    @ObservationIgnored private var imageCheck: Task<Void, Never>?
+
+    /// The listed VMs' names (`noteListedNames`): the default name skips them, and the sheet
+    /// hints when the typed one collides.
+    private(set) var listedNames: [String] = []
+    /// The name the panel chose itself (guest default, ISO file name). While `draftName` still
+    /// equals it the user hasn't typed one, so a guest switch, an ISO or a list change may
+    /// replace it; once they type, it is theirs.
+    @ObservationIgnored private var autoName: String?
+    /// What `autoName` was derived from ("Linux" for "Linux 2"), to re-derive it.
+    @ObservationIgnored private var autoBase = ""
+
     // MARK: - Transitions
 
     /// Open the New VM sheet with fresh defaults. `folder` is Settings' default VM folder.
+    /// While the sheet is already up (File › New VM…, another "+", even mid-Create) it is
+    /// left exactly as it is: re-beginning would throw away the draft — or, during Create,
+    /// reset the sheet the create's success is about to dismiss.
     func beginNew(guest: MachineSpec.Guest = .linux, folder: URL) {
+        guard prompt != .newMachine else { return }
         draftFolder = folder
         draftFullName = NSFullUserName()
         draftUsername = NSUserName()
@@ -70,12 +90,13 @@ final class MachinePanel: PromptPanel {
         draftRemoteLogin = false
         draftImage = nil
         draftError = nil
-        selectGuest(guest)
+        selectGuest(guest, resetName: true)
         begin(.newMachine)
     }
 
-    /// Switch the OS card: sizes and name follow the guest's defaults.
-    func selectGuest(_ guest: MachineSpec.Guest) {
+    /// Switch the OS card: sizes follow the guest's defaults, and so does the name — unless
+    /// the user typed one (`resetName`: a fresh sheet takes the default regardless).
+    func selectGuest(_ guest: MachineSpec.Guest, resetName: Bool = false) {
         draftGuest = guest
         draftSource = guest == .macOS ? .latestMacOS : .linuxISO
         draftImage = nil
@@ -83,29 +104,78 @@ final class MachinePanel: PromptPanel {
         draftCPU = defaults.cpuCount
         draftMemoryGiB = Int(defaults.memoryBytes / MachineSpec.gib)
         draftDiskGiB = Int((defaults.disks.first?.sizeBytes ?? 0) / MachineSpec.gib)
-        draftName = guest.displayName
+        if resetName || !nameIsTyped { setAutoName(guest.displayName) }
+    }
+
+    /// The user typed the name: it is theirs, and nothing the panel does replaces it.
+    private var nameIsTyped: Bool { autoName != nil && draftName != autoName }
+
+    /// The sheet's view of the list (the listings live on `MachineController`), on appear and
+    /// on every change. A name the panel chose is re-derived so it stays unused.
+    func noteListedNames(_ names: [String]) {
+        guard names != listedNames else { return }
+        listedNames = names
+        if let autoName, draftName == autoName { setAutoName(autoBase) }
+    }
+
+    /// `base` made unused among the listed names (`MachineStore.unusedName`): a second "Linux"
+    /// would share a name everywhere in Velox and answer DNS only by its id.
+    private func setAutoName(_ base: String) {
+        let name = MachineStore.unusedName(base, among: listedNames)
+        autoBase = base
+        autoName = name
+        draftName = name
+    }
+
+    /// A short, non-blocking hint when the typed name collides with a listed VM's.
+    var nameHint: String? {
+        let name = MachineSpec.normalized(draftName)
+        guard !name.isEmpty, MachineStore.isNameInUse(name, among: listedNames) else { return nil }
+        return "Name in use."
     }
 
     /// A file was picked or dropped: an `.ipsw` makes it a macOS VM, anything else a Linux ISO.
+    /// A name the panel chose follows the ISO's file name; a typed one is kept.
     func useImage(_ url: URL) {
+        let typed = nameIsTyped
         if url.pathExtension.lowercased() == "ipsw" {
             if draftGuest != .macOS { selectGuest(.macOS) }
             draftSource = .ipsw
         } else {
             if draftGuest != .linux { selectGuest(.linux) }
             draftSource = .linuxISO
-            let base = url.deletingPathExtension().lastPathComponent
-            if draftName == MachineSpec.Guest.linux.displayName, !base.isEmpty {
-                draftName = String(base.prefix(64))
+            let base = MachineSpec.normalized(url.deletingPathExtension().lastPathComponent)
+            if !typed, !base.isEmpty {
+                setAutoName(String(base.prefix(MachineSpec.maxNameLength)))
             }
         }
         draftImage = url
+        draftError = nil
+        checkImage(url, kind: draftSource == .ipsw ? .ipsw : .iso)
+    }
+
+    /// Read the image off main (a slow or network volume must not hitch the sheet) — every
+    /// pick, a re-pick of the same file included. Only the latest pick's result lands.
+    private func checkImage(_ url: URL, kind: MachineSpec.InstallMedia.Kind) {
+        imageCheck?.cancel()
+        checkedImage = nil
+        imageProblem = nil
+        imageCheck = Task { [weak self] in
+            let problem = await Task.detached(priority: .userInitiated) {
+                InstallImage.problem(at: url, kind: kind)
+            }.value
+            guard !Task.isCancelled, let self, self.draftImage == url else { return }
+            self.checkedImage = url
+            self.imageProblem = problem
+        }
     }
 
     func dismiss() {
         prompts.clear()
         draftPassword = ""
         draftError = nil
+        imageCheck?.cancel()
+        imageCheck = nil
     }
 
     // MARK: - Decisions (pure)
@@ -131,6 +201,10 @@ final class MachinePanel: PromptPanel {
         case .linuxISO where draftImage == nil: return "Choose an ISO."
         case .ipsw where draftImage == nil: return "Choose an IPSW."
         default: break
+        }
+        if draftSource != .latestMacOS, let image = draftImage {
+            guard checkedImage == image else { return "Checking image…" }
+            if let imageProblem { return imageProblem }
         }
         if draftCPU < 1 { return "At least 1 CPU." }
         if draftMemoryGiB < minMemoryGiB { return "At least \(minMemoryGiB) GB memory." }

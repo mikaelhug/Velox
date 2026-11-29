@@ -17,8 +17,11 @@ struct MachineDisplayView: NSViewRepresentable {
     /// Changes whenever `adaptor` does (the adaptor is an opaque struct, no identity of its own).
     let generation: Int
     /// ⌘Tab, ⌘Space and friends go to the guest while the view is first responder of the key
-    /// window (per view, a manual check).
+    /// window (per view, a manual check). The caller turns it off while a card covers the screen.
     let capturesSystemKeys: Bool
+    /// False while a card covers the screen (paused, a blocking save): the view gives up the
+    /// keyboard, so the card's buttons and ⌘-Tab work, and takes it back when the card goes.
+    var interactive = true
     /// macOS guests on; Linux opt-in (GNOME adopts a resize unreliably). Off, VZ scales
     /// the guest's fixed boot size into the view.
     let autoResize: Bool
@@ -29,6 +32,8 @@ struct MachineDisplayView: NSViewRepresentable {
 
     final class Coordinator {
         var bound: Int?
+        /// `interactive` as last applied, so focus moves only on a change.
+        var interactive: Bool?
         weak var screen: MachineScreen?
         init(screen: MachineScreen) { self.screen = screen }
     }
@@ -48,14 +53,28 @@ struct MachineDisplayView: NSViewRepresentable {
         if view.automaticallyReconfiguresDisplay != autoResize {
             view.automaticallyReconfiguresDisplay = autoResize
         }
-        guard context.coordinator.bound != generation else { return }
-        view.adaptor = adaptor
-        context.coordinator.bound = generation
-        // Keys go to the guest as soon as the screen appears, not after a first click.
-        let focused = onFocus
-        Task { @MainActor [weak view] in
-            guard let view, let window = view.window, window.makeFirstResponder(view) else { return }
-            focused()
+        let coordinator = context.coordinator
+        let rebind = coordinator.bound != generation
+        if rebind {
+            view.adaptor = adaptor
+            coordinator.bound = generation
+        }
+        guard rebind || coordinator.interactive != interactive else { return }
+        coordinator.interactive = interactive
+        // Responder changes wait for the next turn: never mid view update, and after the view
+        // is in its window. Keys go to the guest as soon as the screen appears (or its card
+        // goes), not after a first click.
+        if interactive {
+            let focused = onFocus
+            Task { @MainActor [weak view] in
+                guard let view, let window = view.window, window.makeFirstResponder(view) else { return }
+                focused()
+            }
+        } else {
+            Task { @MainActor [weak view] in
+                guard let view, let window = view.window, window.firstResponder === view else { return }
+                window.makeFirstResponder(nil)
+            }
         }
     }
 
@@ -64,6 +83,7 @@ struct MachineDisplayView: NSViewRepresentable {
         coordinator.screen?.viewWillUnbind(view)
         view.adaptor = nil
         coordinator.bound = nil
+        coordinator.interactive = nil
     }
 }
 
@@ -82,13 +102,14 @@ struct MachineDisplayView: NSViewRepresentable {
 final class MachineScreen {
     weak var view: VZVirtualMachineView?
     let machineID: String
-    /// Where captures go (`MachineBundle.thumbnailURL`).
-    let thumbnailURL: URL
+    /// Where captures go (`MachineBundle.thumbnailURL`), resolved per capture: a VM moved while
+    /// its screen is bound keeps saving into its new bundle.
+    let thumbnailURL: @MainActor () -> URL
     /// Called when the view is about to be unbound, with `true` when a capture is wanted
     /// (the VM is still live — not when the view goes because the VM stopped).
     var shouldCaptureOnClose: () -> Bool = { false }
 
-    init(machineID: String, thumbnailURL: URL) {
+    init(machineID: String, thumbnailURL: @escaping @MainActor () -> URL) {
         self.machineID = machineID
         self.thumbnailURL = thumbnailURL
     }
@@ -101,7 +122,7 @@ final class MachineScreen {
         if view === unbinding { view = nil }
     }
 
-    /// Copy the current frame and write it (scaled) to `thumbnailURL` off the main actor.
+    /// Copy the current frame and write it (scaled) to `thumbnailURL()` off the main actor.
     func captureThumbnail() {
         guard let view else { return }
         captureThumbnail(from: view)
@@ -109,7 +130,7 @@ final class MachineScreen {
 
     private func captureThumbnail(from view: VZVirtualMachineView) {
         guard let frame = Self.framebufferSurface(in: view).flatMap(FrameCopy.init) else { return }
-        let url = thumbnailURL, id = machineID
+        let url = thumbnailURL(), id = machineID
         Task.detached(priority: .utility) {
             guard frame.write(to: url, maxPixels: Self.thumbnailMaxPixels) else { return }
             await MachineThumbnailer.shared.didSave(id)

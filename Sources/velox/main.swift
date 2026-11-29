@@ -552,6 +552,8 @@ func runDNS(_ args: [String]) -> Never {
             // ... and re-applies only once this apply has finished, success or not: before
             // then it would race a second install/admin prompt (the apply chain is
             // per-process). After it, the app's plan is `.none`.
+            // An explicit request: it may offer the admin prompt again after a decline.
+            PortHelperManager.clearDecline()
             let applied = applyContainerDNS(true)
             NameService.postSettingChanged()   // an open app re-applies
             guard applied else {

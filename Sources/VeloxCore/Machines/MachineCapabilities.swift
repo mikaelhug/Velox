@@ -67,14 +67,14 @@ public struct MachineCapabilities: Equatable, Sendable {
     /// install. Allowed exactly when `needsInstall`.
     public private(set) var install: MachineCapability
     /// Off, and no macOS installed: surfaces offer Install in place of Start.
-    public let needsInstall: Bool
+    public private(set) var needsInstall: Bool
     /// Ask the guest to shut down.
-    public let shutDown: MachineCapability
+    public private(set) var shutDown: MachineCapability
     /// Attach a USB device, insert or eject a medium: the running guest only.
-    public let hotPlug: MachineCapability
-    public let forceStop: MachineCapability
-    public let pause: MachineCapability
-    public let resume: MachineCapability
+    public private(set) var hotPlug: MachineCapability
+    public private(set) var forceStop: MachineCapability
+    public private(set) var pause: MachineCapability
+    public private(set) var resume: MachineCapability
     public private(set) var suspend: MachineCapability
     public private(set) var checkpoint: MachineCapability
     /// Non-nil exactly when `checkpoint` is allowed.
@@ -98,6 +98,9 @@ public struct MachineCapabilities: Equatable, Sendable {
     /// - Parameters:
     ///   - state: this process's view of the VM.
     ///   - bundleExists: false ⇒ a "Not found" row.
+    ///   - listingProblem: the list row can't be used as this VM (its bundle describes another
+    ///     VM, or its settings can't be read), named for the user. Like a missing bundle:
+    ///     nothing may boot, write or move it.
     ///   - lockedElsewhere: the bundle's `run.lock` is held by another process (a second Velox,
     ///     `velox`, a copy of the app) — nothing here may touch it.
     ///   - saveRestoreBlocker: nil when `validateSaveRestoreSupport()` passed; otherwise the
@@ -117,8 +120,14 @@ public struct MachineCapabilities: Equatable, Sendable {
     ///   - fileJob: a Duplicate or Move of the bundle is running, named for the user
     ///     ("Copying…"). Nothing that boots, writes or moves the bundle may start beside it.
     ///   - fileJobsOpen: false while a quit or update is under way: no Duplicate or Move may start.
+    ///   - shuttingDown: a Shut Down or Restart was asked and the guest is still up. No
+    ///     checkpoint then: its pause would hold the guest under the shutdown's deadline.
+    ///
+    /// A missing bundle or a `listingProblem` leaves only Remove from List while off; while
+    /// the VM still runs (on the hardware it booted from) it can still be stopped.
     public init(state: MachineRunState,
                 bundleExists: Bool = true,
+                listingProblem: String? = nil,
                 lockedElsewhere: Bool = false,
                 saveRestoreBlocker: String? = nil,
                 checkpointCount: Int = 0,
@@ -128,18 +137,10 @@ public struct MachineCapabilities: Equatable, Sendable {
                 restoringStarts: Bool = true,
                 snapshotBusy: String? = nil,
                 fileJob: String? = nil,
-                fileJobsOpen: Bool = true) {
-        if !bundleExists {
-            let nf = MachineCapability.blocked("Not found.")
-            install = nf; needsInstall = false
-            start = nf; shutDown = nf; hotPlug = nf; forceStop = nf; pause = nf; resume = nf
-            suspend = nf; checkpoint = nf; checkpointKind = nil; revert = nf
-            manageCheckpoints = nf; editHardware = nf
-            editSettings = nf; rename = nf; duplicate = nf; move = nf; delete = nf
-            removeFromList = .allowed
-            return
-        }
-        if lockedElsewhere {
+                fileJobsOpen: Bool = true,
+                shuttingDown: Bool = false) {
+        let unusable = bundleExists ? listingProblem : "Not found."
+        if lockedElsewhere, unusable == nil {
             let held = MachineCapability.blocked("In use by another app.")
             install = held; needsInstall = false
             start = held; shutDown = held; hotPlug = held; forceStop = held; pause = held
@@ -241,6 +242,9 @@ public struct MachineCapabilities: Equatable, Sendable {
                 checkpoint = busy; checkpointKind = nil
             }
         }
+        if shuttingDown, live {
+            checkpoint = .blocked("Shutting down."); checkpointKind = nil
+        }
 
         // Revert replaces the current disks; the caller stops the VM first.
         if checkpointCount == 0 {
@@ -296,6 +300,13 @@ public struct MachineCapabilities: Equatable, Sendable {
             start = held; install = held; suspend = held; checkpoint = held; checkpointKind = nil
             revert = held; manageCheckpoints = held; editHardware = held; rename = held; duplicate = held; move = held
             delete = held
+            // An offline checkpoint or revert holds `run.lock` and clones under the bundle:
+            // its row must not go mid-clone.
+            removeFromList = held
+            // A start in flight (a revert's own boot) stays cancellable, and a running guest
+            // stays stoppable (a checkpoint's commit runs after the resume); anything else has
+            // no VM of its own to stop.
+            if !live { forceStop = held }
         }
         if let fileJob {
             let held = MachineCapability.blocked(fileJob)
@@ -307,6 +318,17 @@ public struct MachineCapabilities: Equatable, Sendable {
             let closed = MachineCapability.blocked("Quitting or updating.")
             if duplicate.isAllowed { duplicate = closed }
             if move.isAllowed { move = closed }
+        }
+        if let unusable {
+            let held = MachineCapability.blocked(unusable)
+            install = held; needsInstall = false
+            start = held; hotPlug = held; suspend = held; checkpoint = held; checkpointKind = nil
+            revert = held; manageCheckpoints = held; editHardware = held; editSettings = held
+            rename = held; duplicate = held; move = held; delete = held
+            if !live {
+                shutDown = held; forceStop = held; pause = held; resume = held
+                if fileJob == nil { removeFromList = .allowed }
+            }
         }
     }
 }

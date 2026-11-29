@@ -17,6 +17,16 @@ enum MachineSteps {
     /// before consuming anything: a saved state it hadn't restored is still on disk.
     struct StartAbandoned: Error {}
 
+    /// A start that failed (or was abandoned) after it had already consumed the suspended
+    /// state — a confirmed Start Fresh's discard, a mismatched state `resumePlan` removed, or a
+    /// restore that used it up: the bundle holds no saved state any more. Wraps the failure.
+    struct SavedStateConsumed: Error {
+        let underlying: Error
+    }
+
+    /// The bundle at a listed VM's path describes another VM (replaced by hand).
+    static let otherVMRefusal = "That bundle is a different VM."
+
     /// A restore of `Suspended.vzvmsave` failed and the state was kept (`boot`): the
     /// fingerprint matched, so nothing says the file is bad. The start fails; the next Start
     /// tries again, and only the user's confirmed Start Fresh discards it
@@ -171,7 +181,12 @@ enum MachineSteps {
     /// Write `Media.json` (or remove a stale one when there is nothing to carry). A cache-grade
     /// write: losing it only means the media isn't re-attached.
     static func recordMedia(_ media: [HeldMedia], in bundle: MachineBundle) throws {
-        let url = bundle.hotPluggedMediaURL
+        try recordMedia(media, at: bundle.hotPluggedMediaURL)
+    }
+
+    /// The one `Media.json` writer: the bundle's (Suspend) or a live checkpoint's
+    /// (`PendingCheckpoint.mediaURL`).
+    static func recordMedia(_ media: [HeldMedia], at url: URL) throws {
         guard !media.isEmpty else { try? FileManager.default.removeItem(at: url); return }
         try JSONEncoder().encode(media).write(to: url, options: .atomic)
     }
@@ -179,7 +194,12 @@ enum MachineSteps {
     /// Read `Media.json`. It belongs to exactly one saved state: the boot deletes it once it
     /// commits to consuming that state (restored or cold-booted), never on a start that gave up.
     static func readRecordedMedia(_ bundle: MachineBundle) -> [HeldMedia] {
-        guard let data = try? Data(contentsOf: bundle.hotPluggedMediaURL) else { return [] }
+        readRecordedMedia(at: bundle.hotPluggedMediaURL)
+    }
+
+    /// A checkpoint's record (`RevertOutcome.restoreMediaURL`) is reusable: read, never deleted.
+    static func readRecordedMedia(at url: URL) -> [HeldMedia] {
+        guard let data = try? Data(contentsOf: url) else { return [] }
         return (try? JSONDecoder().decode([HeldMedia].self, from: data)) ?? []
     }
 
@@ -264,13 +284,23 @@ enum MachineSteps {
     /// the same step, so a Suspend that claims the slot next fingerprints the spec on disk.
     /// Returns the written spec (nil: nothing to write). A failed spec write still releases
     /// the slot, with the link's spec unchanged (it then matches the unchanged disk copy).
+    /// An id this machine doesn't have (an earlier boot's) unplugs nothing, so the spec is left
+    /// alone — a boot ISO still attached must not be recorded as ejected — and the stale record
+    /// is dropped from the link.
     static func ejectMedia(_ link: MachineLink, id: UUID, bundle: MachineBundle,
                            ejectingInstall path: String?) async throws -> MachineSpec? {
         try await withCheckedThrowingContinuation { (c: CheckedContinuation<MachineSpec?, Error>) in
-            link.manager.detachUSB(id) { result in
-                if case .failure(let error) = result {
+            link.manager.detachUSB(reporting: id) { result in
+                let found: Bool
+                switch result {
+                case .failure(let error):
                     link.endHotPlug()
                     c.resume(throwing: error); return
+                case .success(let detached): found = detached
+                }
+                guard found else {
+                    link.endHotPlug(adding: nil, removing: id, ejectingInstall: nil)
+                    c.resume(throwing: VeloxError.machine("Already ejected.")); return
                 }
                 guard let path else {
                     link.endHotPlug(adding: nil, removing: id, ejectingInstall: nil)
@@ -360,6 +390,11 @@ enum MachineSteps {
                 }
             }
             if kind == .live {
+                // The checkpoint's state carries no USB media (S2): record what the save
+                // detaches in its folder, so every resume from it plugs the media back in.
+                do { try recordMedia(media, at: pending.mediaURL) } catch {
+                    giveBack([], error); return
+                }
                 detach(manager, media) { gone, error in
                     if !gone.isEmpty { link.media = media.filter { !gone.contains($0) } }
                     if let error { paused(gone, error); return }
@@ -421,22 +456,39 @@ enum MachineSteps {
     ///
     /// - Parameter checkpointState: a reverted live checkpoint's `State.vzvmsave` to restore
     ///   instead of `Suspended.vzvmsave`. Never deleted here; a failed restore cold-boots.
+    /// - Parameter checkpointMedia: that checkpoint's `Media.json` (`restoreMediaURL`): the
+    ///   media its save detached, re-attached after the resume. Read, never deleted.
     /// - Parameter proceed: false once the start was overtaken (start gate closed, or a Force
     ///   Stop). Checked before anything is consumed and once more after the machine came up.
     /// - Parameter fresh: the user confirmed Start Fresh: cold boot, discarding a saved state.
     /// - Parameter discardingSavedState: the user confirmed that this recovery or provisioning
     ///   boot discards a suspended state; without it (or `fresh`) such a boot is refused.
+    /// - Parameter machineID: the VM this start is for. A bundle at its path that describes
+    ///   another VM is refused before anything is read or written in it.
     /// - Throws: `StartAbandoned` when overtaken; `ResumeFailedStateKept` when restoring
     ///   `Suspended.vzvmsave` failed (it is kept); or a saved state that had to go but couldn't.
-    static func boot(_ link: MachineLink, bundle: MachineBundle, recovery: Bool,
+    ///   Any of these is wrapped in `SavedStateConsumed` once the suspended state is gone.
+    static func boot(_ link: MachineLink, machineID: String, bundle: MachineBundle, recovery: Bool,
                      provisioning: MacInstaller.Provisioning?, checkpointState: URL? = nil,
+                     checkpointMedia: URL? = nil,
                      notice initialNotice: String? = nil, fresh: Bool = false,
                      discardingSavedState: Bool = false,
                      proceed: @escaping @Sendable () -> Bool) async throws -> BootOutcome {
         guard proceed() else { throw StartAbandoned() }
         var spec = try bundle.loadSpec()
+        // Never boot (or stamp `firstBootedAt` into) another VM's bundle under this VM's id.
+        guard spec.id == machineID else { throw VeloxError.machine(otherVMRefusal) }
+        // What earlier runs left on the disks decides a first boot before the hardware is built
+        // (`bootISO`): an installed VM whose last run ended unseen (quit, crash) is one.
+        // Persisted with `lastBooted` below, once this boot has started.
+        if MachineSnapshots.provesFirstBoot(spec, started: false,
+                                            diskHoldsData: MachineSnapshots.diskHoldsData(bundle, spec: spec)) {
+            spec.firstBootedAt = Date()
+        }
         let plan = checkpointState.map { MachineSnapshots.ResumePlan.restore($0) }
             ?? MachineSnapshots.resumePlan(bundle, spec: spec)
+        // Whether the suspended state is gone by now (a mismatch was just discarded).
+        var consumed = checkpointState == nil && plan == .discarded
         // A state that didn't fit but couldn't be removed: never cold-boot past it (a later
         // Start would restore it onto moved-on disks).
         if case .discardFailed(let reason) = plan { throw VeloxError.machine(reason) }
@@ -446,8 +498,10 @@ enum MachineSteps {
             throw VeloxError.machine(suspendedRefusal)
         }
         var notice: String? = plan == .discarded ? "Saved state didn't match. Started fresh." : initialNotice
-        // Media a Suspend detached belongs to that saved state only (read + deleted here).
-        let recorded = checkpointState == nil ? readRecordedMedia(bundle) : []
+        // Media a Suspend detached belongs to that saved state only (read + deleted here); a
+        // checkpoint's belongs to its state, which is reusable (read, kept).
+        let recorded = checkpointState == nil ? readRecordedMedia(bundle)
+            : checkpointMedia.map(readRecordedMedia(at:)) ?? []
         let mac = DHCPLeases.parseMAC(spec.network.macAddress)
         let baseline = mac.flatMap { DHCPLeases.baseline(for: $0, in: DHCPLeases.read()) }
         let acquired = try MachineNetworkHost.shared.attachment(for: spec)
@@ -470,12 +524,15 @@ enum MachineSteps {
                     link, from: url, spec: spec, bundle: bundle, acquired: acquired,
                     fromCheckpoint: checkpointState != nil, recorded: recorded, notice: notice,
                     proceed: proceed)
+                // Returned: restored and removed, or removed for the cold-boot fallback.
+                if checkpointState == nil { consumed = true }
             } else if case .restore = plan {
                 guard proceed() else { throw StartAbandoned() }
                 // Recovery, provisioning or a confirmed Start Fresh needs a cold boot; the saved
                 // state can't follow it (consent checked above). Fail rather than boot past a
                 // state that would survive it.
                 try MachineSnapshots.discardSavedState(bundle)
+                if checkpointState == nil { consumed = true }
             }
             if !restored {
                 guard proceed() else { throw StartAbandoned() }
@@ -512,11 +569,16 @@ enum MachineSteps {
                 throw StartAbandoned()
             }
             let now = Date()
-            if spec.firstBootedAt == nil { spec.firstBootedAt = now }
+            // A resumed state proves an earlier run; a cold start proves one only for macOS
+            // (`provesFirstBoot`). A Linux run that never leaves the firmware stamps nothing:
+            // its ISO stays required. Its end re-checks the disks (`recordFirstBootIfProven`).
+            if restored || MachineSnapshots.provesFirstBoot(spec, started: true, diskHoldsData: false) {
+                if spec.firstBootedAt == nil { spec.firstBootedAt = now }
+            }
             spec.lastBooted = now
-            // Only this writer's fields: the VM is live now (§14).
+            // Only this writer's fields: the VM is live now (§14). Never clears a stamp.
             let firstBooted = spec.firstBootedAt
-            _ = try? bundle.updateSpec { $0.firstBootedAt = firstBooted; $0.lastBooted = now }
+            _ = try? bundle.updateSpec { $0.firstBootedAt = $0.firstBootedAt ?? firstBooted; $0.lastBooted = now }
             return BootOutcome(spec: spec,
                                saveRestoreBlocker: link.saveRestoreBlocker,
                                restored: restored, media: media,
@@ -535,7 +597,7 @@ enum MachineSteps {
                 if acquired != nil { MachineNetworkHost.shared.release(machineID: spec.id) }
                 link.media = []
             }
-            throw error
+            throw consumed ? SavedStateConsumed(underlying: error) : error
         }
     }
 

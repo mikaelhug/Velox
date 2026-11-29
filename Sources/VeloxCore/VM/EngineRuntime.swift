@@ -166,7 +166,9 @@ public final class EngineRuntime: @unchecked Sendable {
             }
             // Named access: route container subnets to the guest (next hop = guest IP),
             // and request the one-time grant (porthelper install + /etc/resolver) so the
-            // routes apply. Silent if already installed; declined ⇒ named access stays off.
+            // routes apply. Silent if already installed, and after a decline anywhere in this process
+            // (`PortHelperManager.isDeclined`, lifted only by an explicit Install/`velox dns on`):
+            // declined ⇒ named access stays off, with no prompt on every nap wake or Restart.
             // Re-check `stopped` at every step: `setGateway` would repopulate the gateway
             // `stop()` just cleared, and `ensureInstalled` can pop the one-time admin
             // prompt — both for an engine that no longer exists.

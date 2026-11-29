@@ -79,6 +79,9 @@ final class EngineController {
     /// nil once all are down, otherwise why not. A sibling hook, not a member, so the engine
     /// stays VM-agnostic.
     @ObservationIgnored var settleMachinesForUpdate: (() async -> String?)?
+    /// Called once the engine VM is up with its disks open — the moment its XPC process can be
+    /// told apart from other VMs by those disks (`MachineController` re-discovers on it).
+    @ObservationIgnored var engineDidStart: (() -> Void)?
 
     /// The data disk the running VM actually has open, set beside `instanceLock` and cleared
     /// in `cleanup()`.
@@ -506,7 +509,7 @@ final class EngineController {
     @ObservationIgnored private nonisolated let containerDNSSetting = Locked(true)
     /// The one porthelper client for the setting: its install is single-flight, so two quick
     /// toggles share one admin prompt.
-    @ObservationIgnored private var dnsHelper = PortHelperManager()
+    @ObservationIgnored private let dnsHelper = PortHelperManager()
     @ObservationIgnored private var dnsApplyTask: Task<Void, Never>?
     @ObservationIgnored private var dnsApplyGeneration = 0
     /// `velox dns on|off` saved a new setting: re-read it. A push, never a poll (§8).
@@ -587,9 +590,10 @@ final class EngineController {
     }
 
     /// Settings' Install/Remove button: re-run the apply when the file doesn't match the setting.
-    /// A fresh helper client: an explicit click may offer the admin prompt a decline suppressed.
+    /// An explicit click may offer the admin prompt a decline suppressed — the only place in the
+    /// app that lifts the process-wide decline (engine boots stay silent after one).
     func retryContainerDNS() {
-        dnsHelper = PortHelperManager()
+        PortHelperManager.clearDecline()
         applyContainerDNS()
     }
 
@@ -768,6 +772,10 @@ final class EngineController {
             // From here on the guest is RUNNING and holding `data.img`, so any later failure
             // has to power it off rather than just drop the plumbing — see the catch below.
             vmStarted = true
+            // The VZ process has its disks open now: let the VM table classify it as the
+            // engine without waiting out dockerd's readiness (a fast path — the sampler also
+            // re-classifies a young unknown process on its own).
+            engineDidStart?()
             // Stopped/torn down while the VM was starting — don't wire plumbing onto a
             // dead or stopping VM (the teardown path bumped the generation).
             guard gen == startGeneration else { return }

@@ -660,6 +660,18 @@ private func concurrentlyAppend(_ ids: [String]) {
     let busyRunning = MachineCapabilities(state: .running, snapshotBusy: "Saving…")
     check(busyRunning.shutDown.isAllowed && busyRunning.forceStop.isAllowed,
           "snapshot busy keeps Shut Down and Force Stop")
+    // An offline checkpoint or revert clones under the bundle with the VM at rest: its row
+    // can't be removed mid-clone, and there is no VM for Force Stop.
+    for s in [S.stopped, .suspended] {
+        let b = MachineCapabilities(state: s, checkpointCount: 1, snapshotBusy: "Reverting…")
+        equal(b.removeFromList.reason, "Reverting…", "snapshot busy holds Remove from List in \(s)")
+        check(!b.forceStop.isAllowed, "snapshot busy: no Force Stop at rest in \(s)")
+    }
+    // A revert's own boot stays cancellable.
+    for s in [S.starting, .restoring] {
+        check(MachineCapabilities(state: s, snapshotBusy: "Reverting…").forceStop.isAllowed,
+              "snapshot busy keeps Force Stop of a revert's boot (\(s))")
+    }
     equal(MachineCapabilities(state: .stopped, installed: false, snapshotBusy: "Saving…").install.reason,
           "Saving…", "snapshot busy blocks install")
     // Settings, rename, move.
@@ -685,6 +697,48 @@ private func concurrentlyAppend(_ ids: [String]) {
             check((1...40).contains((cap.reason ?? "").count), "blocked in \(s) has a short reason: \(cap.reason ?? "nil")")
         }
     }
+    machineListingProblemCapabilityTests()
+}
+
+/// A row turned Wrong VM / Unreadable, a bundle gone while running, and a Shut Down in flight.
+@MainActor private func machineListingProblemCapabilityTests() {
+    typealias S = MachineRunState
+    // Wrong VM / Unreadable while off: only Remove from List, like Not found.
+    for s in [S.stopped, .suspended] {
+        let wrong = MachineCapabilities(state: s, listingProblem: "Wrong VM.", checkpointCount: 1)
+        for cap in [wrong.start, wrong.install, wrong.suspend, wrong.checkpoint, wrong.revert,
+                    wrong.manageCheckpoints, wrong.editHardware, wrong.editSettings, wrong.rename,
+                    wrong.duplicate, wrong.move, wrong.delete, wrong.hotPlug, wrong.forceStop] {
+            equal(cap.reason, "Wrong VM.", "listing problem blocks everything in \(s)")
+        }
+        check(wrong.removeFromList.isAllowed, "listing problem: Remove from List stays in \(s)")
+        check(!wrong.needsInstall && wrong.checkpointKind == nil, "listing problem: no install or checkpoint kind")
+    }
+    // It wins over another app's lock: the lock probe was of another VM's bundle.
+    let both = MachineCapabilities(state: .stopped, listingProblem: "Unreadable.", lockedElsewhere: true)
+    equal(both.start.reason, "Unreadable.", "listing problem named over In use")
+    check(both.removeFromList.isAllowed, "…and still removable")
+    // While the VM still runs on the hardware it booted: it can be stopped, nothing else.
+    for problem in ["Wrong VM.", nil] {
+        let live = MachineCapabilities(state: .running, bundleExists: problem != nil, listingProblem: problem)
+        check(live.shutDown.isAllowed && live.forceStop.isAllowed && live.pause.isAllowed,
+              "unusable row while running keeps Shut Down, Force Stop, Pause")
+        check(!live.start.isAllowed && !live.suspend.isAllowed && !live.checkpoint.isAllowed
+              && !live.hotPlug.isAllowed && !live.editSettings.isAllowed,
+              "unusable row while running blocks the bundle's writers")
+        equal(live.removeFromList.reason, "Shut down first.", "…and the row stays until it stops")
+    }
+    let pausedGone = MachineCapabilities(state: .paused, bundleExists: false)
+    check(pausedGone.resume.isAllowed, "Not found while paused: Resume stays")
+    // Shut Down or Restart in flight: no checkpoint (its pause would outlast the deadline).
+    for s in [S.running, .paused] {
+        let down = MachineCapabilities(state: s, shuttingDown: true)
+        equal(down.checkpoint.reason, "Shutting down.", "no checkpoint mid-shutdown (\(s))")
+        check(down.checkpointKind == nil, "…and no kind (\(s))")
+        check(down.forceStop.isAllowed, "…Force Stop stays (\(s))")
+    }
+    check(MachineCapabilities(state: .stopped, shuttingDown: true).checkpoint.isAllowed,
+          "a pending Restart's stopped VM can still be checkpointed")
 }
 
 // MARK: - QuitPlan

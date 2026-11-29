@@ -43,9 +43,30 @@ enum JSONManifest {
     static func backup(_ target: URL) {
         let fm = FileManager.default
         guard fm.fileExists(atPath: target.path) else { return }
-        let bak = target.appendingPathExtension("bak")
+        let bak = backupURL(for: target)
         try? fm.removeItem(at: bak)
         try? fm.copyItem(at: target, to: bak)
+    }
+
+    /// Where `backup` keeps `target`'s last good copy.
+    static func backupURL(for target: URL) -> URL { target.appendingPathExtension("bak") }
+
+    /// `candidate`, or `candidate-2`, `-3`… — the first name with nothing at it, nor at it plus
+    /// the `alsoFree` extension. A quarantine never replaces an earlier one (two resets in the
+    /// same second would otherwise delete the first bad file).
+    static func unusedURL(_ candidate: URL, alsoFree ext: String) -> URL {
+        let fm = FileManager.default
+        func taken(_ u: URL) -> Bool {
+            fm.fileExists(atPath: u.path) || fm.fileExists(atPath: u.appendingPathExtension(ext).path)
+        }
+        var url = candidate
+        var n = 2
+        while taken(url) {
+            url = candidate.deletingLastPathComponent()
+                .appendingPathComponent(candidate.lastPathComponent + "-\(n)")
+            n += 1
+        }
+        return url
     }
 
     /// Temp file → fsync → `rename(2)` → fsync the directory.
@@ -124,18 +145,37 @@ enum JSONManifest {
         /// may have fixed the file by hand since; a file that reads correctly now is left alone
         /// (`readsCorrectly`). The bad file is preserved, not deleted, so a hand-repair is still
         /// possible.
+        ///
+        /// The `.bak` goes aside with it (`<name>.corrupt-<unix time>.bak`): it is the last good
+        /// list, and left in place the second write of the new list would overwrite it
+        /// (`backup` copies the live file over `.bak`; the first write has no live file to copy).
+        /// Neither move ever replaces an earlier quarantine: a name already taken gets a suffix.
         @discardableResult
         func quarantineCorrupt() throws -> URL {
             try Paths.ensureRoot()
             let lock = try FileLock(at: lockURL, what: what)
             defer { lock.release() }
             if (try? load()) != nil { throw readsCorrectly }
-            let quarantined = url.appendingPathExtension("corrupt-\(Int(Date().timeIntervalSince1970))")
             let fm = FileManager.default
+            let quarantined = JSONManifest.unusedURL(
+                url.appendingPathExtension("corrupt-\(Int(Date().timeIntervalSince1970))"),
+                alsoFree: "bak")
             guard fm.fileExists(atPath: url.path) else { return quarantined }
-            try? fm.removeItem(at: quarantined)
             try fm.moveItem(at: url, to: quarantined)
             Log.warn("\(what): quarantined an unreadable manifest to \(quarantined.lastPathComponent)")
+            let bak = JSONManifest.backupURL(for: url)
+            if fm.fileExists(atPath: bak.path) {
+                let keptBak = quarantined.appendingPathExtension("bak")
+                do {
+                    try fm.moveItem(at: bak, to: keptBak)
+                    Log.warn("\(what): kept the last good copy as \(keptBak.lastPathComponent)")
+                } catch {
+                    // The live file is already aside; a .bak that couldn't move stays where it
+                    // was (the next write may replace it), so say so rather than fail the reset.
+                    Log.warn("\(what): couldn't move \(bak.lastPathComponent) aside: \(error.localizedDescription)")
+                }
+            }
+            Storage.fsyncDirectory(url.deletingLastPathComponent())
             return quarantined
         }
     }

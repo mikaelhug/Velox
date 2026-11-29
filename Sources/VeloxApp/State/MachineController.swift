@@ -59,6 +59,15 @@ final class MachineController {
         self.engine = engine
         sampler.onProcessesChanged = { [weak self] in self?.processesChanged() }
         engine.settleMachinesForUpdate = { [weak self] in await self?.settleForUpdate() }
+        // A new engine process is found at launch, before it opens its disk, so it can only
+        // be classified as the engine (not an Other Apps row) once it is running.
+        // The re-scan's adopt runs `processesChanged`, which records the process as this
+        // app's own (`ownEngineKey`) while the disk is attached.
+        engine.engineDidStart = { [weak self] in
+            guard let self else { return }
+            self.noteOwnEngineProcess()   // already classified before the start finished
+            if self.sampler.isActive { self.sampler.discover() }
+        }
     }
 
     // MARK: - List
@@ -138,8 +147,13 @@ final class MachineController {
             guard let session = sessionTable[listing.id],
                   refreshingAll || previous[listing.id] != listing else { continue }
             sessionPaths[listing.id] = listing.comparablePath
-            if let spec = listing.spec { session.update(bundle: listing.bundle, spec: spec) }
-            else { session.refreshBundleFacts() }
+            switch listing.status {
+            case .ok(let spec): session.update(bundle: listing.bundle, spec: spec)
+            case .notFound: session.refreshBundleFacts()   // `bundleExists` says it
+            // Not this VM's bundle any more: nothing may boot or write it under this id.
+            case .unreadable: session.markListingProblem("Unreadable.")
+            case .mismatched: session.markListingProblem("Wrong VM.")
+            }
         }
         publishMachineNames()   // a rename moves `<vm>.vm.velox.local`
     }
@@ -158,10 +172,13 @@ final class MachineController {
         return sessionTable[id]
     }
 
-    /// The session for a listed, readable VM — created on first use.
+    /// The session for a listed, readable VM — created on first use. Reads the observed list
+    /// and session set first, even on the cached path: a view holding the result must redraw
+    /// when its row goes, or it keeps acting on a session the controller no longer counts.
     func session(_ id: String) -> MachineSession? {
-        if let existing = sessionTable[id] { return existing }
-        guard let listing = listing(id), let spec = listing.spec else { return nil }
+        let row = listing(id)
+        if let existing = existingSession(id) { return existing }
+        guard let listing = row, let spec = listing.spec else { return nil }
         let session = MachineSession(bundle: listing.bundle, spec: spec,
                                      suspended: savedStates.contains(id))
         session.controller = self
@@ -189,8 +206,31 @@ final class MachineController {
     // MARK: - Engine row and other apps' VMs
 
     /// The engine VM runs in another process (`velox start`): its row is read-only here.
+    /// Not this app's own engine VM left running after a stop timed out (`vmUnreachable`): its
+    /// disk is still attached here, and its row keeps this app's controls.
+    ///
+    /// Never this app's own engine process on its way out: `cleanup()` clears
+    /// `attachedDiskURL` before the kqueue exit reaches the sampler, so for that moment the
+    /// exiting XPC process would read as `velox start`'s (`ownEngineKey`).
     var engineRunsElsewhere: Bool {
-        !(engine.state.isOn || engine.state.isBusy) && sampler.engineProcess != nil
+        guard !(engine.state.isOn || engine.state.isBusy), engine.attachedDiskURL == nil,
+              !engine.vmUnreachable, let process = sampler.engineProcess else { return false }
+        return process.key != ownEngineKey
+    }
+
+    /// The engine VM process this app booted, recorded while its disk was attached here.
+    /// `InstanceLock` makes that sound: while this app holds the disk, no other process can
+    /// run the engine, so the engine process seen then is ours. Cleared when it exits.
+    private var ownEngineKey: VMProcessKey?
+
+    /// Record (or drop) `ownEngineKey` from the sampler's current engine process.
+    private func noteOwnEngineProcess() {
+        let current = sampler.engineProcess?.key
+        if engine.attachedDiskURL != nil {
+            if let current, current != ownEngineKey { ownEngineKey = current }
+        } else if let own = ownEngineKey, !sampler.processes.contains(where: { $0.key == own }) {
+            ownEngineKey = nil
+        }
     }
 
     var engineUsage: MachineStatsSampler.Usage? {
@@ -204,6 +244,7 @@ final class MachineController {
     var foreignProcesses: [VMProcess] { sampler.foreignProcesses }
 
     private func processesChanged() {
+        noteOwnEngineProcess()
         for (id, session) in sessionTable {
             let key = sessionPaths[id].flatMap { sampler.process(forBundlePath: $0) }?.key
             if session.processKey != key { session.processKey = key }
@@ -254,7 +295,8 @@ final class MachineController {
         if found != networks { networks = found }
     }
 
-    private func recount() {
+    /// Re-count live sessions (a start, stop, or an install beginning or ending).
+    func recount() {
         let n = sessionTable.values.filter(\.isLive).count
         if runningCount == 0, n > 0 { AppPresence.prepareBackgroundNotice() }
         if n != runningCount { runningCount = n }
@@ -343,7 +385,12 @@ final class MachineController {
     }
 
     /// Open the New VM sheet in Settings' default VM folder.
+    /// Already open: only bring it forward — a second New VM must not reset the draft.
     func beginNew() {
+        if panel.prompt == .newMachine {
+            AppPresence.openDashboard()
+            return
+        }
         panel.beginNew(folder: engine.config.machineFolderURL)
     }
 
@@ -366,7 +413,9 @@ final class MachineController {
         } catch {
             panel.draftError = VeloxError.brief(error); return
         }
-        panel.dismiss()
+        // Only the sheet this create came from: the user may have closed it while the bundle
+        // was written, and a prompt opened since is not ours to close.
+        if panel.prompt == .newMachine { panel.dismiss() }
         await reload()
         guard let session = session(spec.id) else { return }
         openWindow(spec.id)
@@ -458,6 +507,9 @@ final class MachineController {
             guard url.isFileURL, url.pathExtension == MachineBundle.pathExtension else { continue }
             let path = await Task.detached(priority: .userInitiated) { Paths.comparablePath(url) }.value
             if let hit = listings.first(where: { $0.comparablePath == path }) {
+                // A listing that read as missing (Put Back from the Trash, a drive re-plugged)
+                // is back at this path: re-read it so the window doesn't open on "Not found".
+                if hit.spec == nil { await reload() }
                 openWindow(hit.id)
                 continue
             }

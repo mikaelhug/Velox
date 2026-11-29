@@ -65,6 +65,18 @@ import VeloxCore
         check(false, "attachUSB without a VM → vmNotRunning")
     }
     equal(stopped, 2, "forceStop with nothing running drains every completion")
+    // The found/not-found detach (Eject): no VM → vmNotRunning, never a "detached".
+    nonisolated(unsafe) var reported: Result<Bool, Error>?
+    let reportGroup = DispatchGroup()
+    reportGroup.enter()
+    manager.detachUSB(reporting: UUID()) { reported = $0; reportGroup.leave() }
+    if await vmmDrained(reportGroup, within: 5), case .failure(let error)? = reported,
+       let velox = error as? VeloxError, case .vmNotRunning = velox {
+        check(true, "detachUSB(reporting:) without a VM → vmNotRunning")
+    } else {
+        check(false, "detachUSB(reporting:) without a VM → vmNotRunning")
+    }
+    await restoreImageHoldTests()
     check(states.isEmpty, "onStateChange reports nothing while no machine exists")
 
     let adaptor = await manager.makeViewAdaptor()
@@ -116,4 +128,35 @@ private nonisolated func vmmDrained(_ group: DispatchGroup, within seconds: Doub
     check(VMManager.isCurrent(a, of: a), "current machine's callback acts")
     check(!VMManager.isCurrent(a, of: b), "A's late callback leaves B alone")
     check(!VMManager.isCurrent(a, of: nil), "callback after clear is a no-op")
+}
+
+/// `MacInstaller.RestoreImageHold` keeps a cached IPSW's download lock from verification to the
+/// install's end, and `fetchLatestSupported` returns at once when cancelled.
+@MainActor private func restoreImageHoldTests() async {
+    let fm = FileManager.default
+    let dir = fm.temporaryDirectory.appendingPathComponent("velox-ipsw-hold-\(getpid())")
+    try? fm.createDirectory(at: dir, withIntermediateDirectories: true)
+    defer { try? fm.removeItem(at: dir) }
+    let ipsw = dir.appendingPathComponent("TEST1.ipsw")
+    fm.createFile(atPath: ipsw.path, contents: Data([0]))
+    let hold = MacInstaller.RestoreImageHold(url: ipsw, lock: Downloader.tryLock(for: ipsw))
+    check(hold.holdsLock, "hold owns the image's download lock")
+    check(Downloader.tryLock(for: ipsw) == nil, "a Clear can't take a held image's lock")
+    equal(MacInstaller.evictCache(in: dir, keeping: nil), 0, "eviction skips a held image")
+    check(fm.fileExists(atPath: ipsw.path), "…and the image stays")
+    hold.release()
+    hold.release()
+    check(!hold.holdsLock, "release is idempotent")
+    let after = Downloader.tryLock(for: ipsw)
+    check(after != nil, "released: the lock is free again")
+    after?.release()
+
+    // Already cancelled: no catalog lookup is made, the call returns CancellationError.
+    let task = Task { () -> Bool in
+        withUnsafeCurrentTask { $0?.cancel() }
+        do { _ = try await MacInstaller.fetchLatestSupported(); return false }
+        catch is CancellationError { return true }
+        catch { return false }
+    }
+    check(await task.value, "a cancelled catalog lookup throws CancellationError at once")
 }

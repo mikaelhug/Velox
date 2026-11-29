@@ -11,6 +11,7 @@ import VeloxCore
     dhcpLeaseWatcherTest()
     probeCPUMathTests()
     probeOwnerClassificationTests()
+    classificationSettleTests()
     probeLiveTests()
 }
 
@@ -224,6 +225,39 @@ private let leaseFixture = """
     equal(VMOwner.unknown.label(creator: "Foo"), "Other: Foo", "unknown labelled by creator (display only)")
     equal(VMOwner.unknown.label(creator: " "), "Other", "blank creator ignored")
     equal(VMOwner.tart.label(creator: "UTM"), "Tart", "creator never overrides a path verdict")
+}
+
+@MainActor private func classificationSettleTests() {
+    section("VMClassificationSettle (young unknown VZ process)")
+    let now = Date(timeIntervalSince1970: 1_800_000_100)
+    func proc(age: TimeInterval, owner: VMOwner = .unknown, other: Bool = false, pid: pid_t = 7) -> VMProcess {
+        let start = now.timeIntervalSince1970 - age
+        let key = VMProcessKey(pid: pid, startSeconds: Int(start.rounded(.down)),
+                               startMicros: Int((start - start.rounded(.down)) * 1_000_000))
+        return VMProcess(key: key, isOtherUser: other, files: [], owner: owner)
+    }
+    typealias S = VMClassificationSettle
+    check(S.isPending(proc(age: 0.1), now: now), "just-launched unknown is pending, not Other")
+    check(!S.isPending(proc(age: S.window + 1), now: now), "unknown past the window is shown as Other")
+    check(!S.isPending(proc(age: 0.1, owner: .veloxEngine), now: now), "classified is never pending")
+    check(!S.isPending(proc(age: 0.1, other: true), now: now), "another user's (no fds) is never pending")
+    equal(S.checkpoints.first, 0.25, "backoff starts at 0.25 s")
+    check(zip(S.checkpoints, S.checkpoints.dropFirst()).allSatisfy { $1 > $0 && $1 - $0 <= 8 },
+          "checkpoints rise, steps capped at 8 s")
+    check((S.checkpoints.last ?? 0) > S.window, "last checkpoint ages the process out")
+    check(S.nextDelay([], now: now) == nil, "nothing pending → no re-discovery")
+    check(S.nextDelay([proc(age: S.window + 1), proc(age: 0, owner: .utm)], now: now) == nil,
+          "aged-out and classified → no re-discovery")
+    check(abs((S.nextDelay([proc(age: 0)], now: now) ?? 0) - 0.25) < 0.01, "first retry 0.25 s after launch")
+    check(abs((S.nextDelay([proc(age: 0.3)], now: now) ?? 0) - 0.45) < 0.01, "second retry at age 0.75 s")
+    check(abs((S.nextDelay([proc(age: 20, pid: 1), proc(age: 0.1, pid: 2)], now: now) ?? 0) - 0.15) < 0.01,
+          "a new arrival gets the fast start while an older one is on its slow tail")
+    let tail = S.nextDelay([proc(age: S.window - 0.5)], now: now) ?? 0
+    check(tail > 0.5 && tail <= 0.7, "final retry lands just past the window (\(tail) s)")
+    // Walk one process through: every re-discovery lands, the window ends it.
+    var age: TimeInterval = 0, tries = 0
+    while let d = S.nextDelay([proc(age: age)], now: now), tries < 50 { age += d; tries += 1 }
+    check(tries <= 10 && age > S.window, "bounded: \(tries) re-discoveries, ends at \(age) s")
 }
 
 @MainActor private func probeLiveTests() {

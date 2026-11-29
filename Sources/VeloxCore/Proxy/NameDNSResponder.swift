@@ -119,6 +119,12 @@ public final class NameDNSResponder: @unchecked Sendable {
         while true {
             let c = accept(tcpFd, nil, nil)
             if c < 0 { return }                       // EWOULDBLOCK — drained
+            // Darwin's accept() hands back a socket that inherits the listener's O_NONBLOCK.
+            // serveTCP reads blocking (bounded by SO_RCVTIMEO, which a non-blocking socket
+            // ignores): left non-blocking, the first read() of a length prefix that has not
+            // arrived yet returns EAGAIN and the connection closes unanswered. The listener
+            // itself stays non-blocking so this loop drains and returns.
+            guard Self.makeBlocking(c) else { close(c); continue }
             let n = tcpInFlight.withLock { v -> Int in v += 1; return v }
             guard n <= Self.maxTCPInFlight else {
                 tcpInFlight.withLock { $0 -= 1 }
@@ -131,6 +137,16 @@ public final class NameDNSResponder: @unchecked Sendable {
                 self?.tcpInFlight.withLock { $0 -= 1 }
             }
         }
+    }
+
+    /// Clear O_NONBLOCK (inherited from the listener on Darwin) and SIGPIPE-proof `c`, so a
+    /// client that hangs up mid-reply costs an EPIPE, not the process. False if fcntl fails.
+    static func makeBlocking(_ c: Int32) -> Bool {
+        let fl = fcntl(c, F_GETFL, 0)
+        guard fl >= 0, fcntl(c, F_SETFL, fl & ~O_NONBLOCK) == 0 else { return false }
+        var yes: Int32 = 1
+        setsockopt(c, SOL_SOCKET, SO_NOSIGPIPE, &yes, socklen_t(MemoryLayout<Int32>.size))
+        return true
     }
 
     /// One TCP connection: `[2-byte length][message]`, repeated until EOF (RFC 7766 allows

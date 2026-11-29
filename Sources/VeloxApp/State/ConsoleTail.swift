@@ -38,19 +38,21 @@ final class ConsoleTail: @unchecked Sendable {
         src.setEventHandler { [weak self] in
             guard let self else { return }
             if src.data.contains(.delete) || src.data.contains(.rename) { self.stopOnQueue(); return }
-            self.drain()
+            if !self.drain() { self.stopOnQueue() }
         }
         // The source owns the file fd from here: close it only once the source has let go of
         // it, never while it is still registered (fd reuse / EXC_GUARD — as `EngineLogStore`).
         src.setCancelHandler { close(fd) }
         source = src
         src.resume()
-        drain()
+        if !drain() { stopOnQueue() }
     }
 
-    /// Copy everything appended since the last read. On `queue`.
-    private func drain() {
-        guard fileFD >= 0, writeFD >= 0 else { return }
+    /// Copy everything appended since the last read. On `queue`. False when the store has
+    /// closed its end, so there is nothing left to feed.
+    @discardableResult
+    private func drain() -> Bool {
+        guard fileFD >= 0, writeFD >= 0 else { return false }
         var buf = [UInt8](repeating: 0, count: 64 * 1024)
         while true {
             let n = buf.withUnsafeMutableBytes { pread(fileFD, $0.baseAddress, $0.count, offset) }
@@ -58,14 +60,19 @@ final class ConsoleTail: @unchecked Sendable {
             offset += off_t(n)
             // The one EINTR/short-write loop (§10). False: the store closed its end.
             let sent = buf.withUnsafeBytes { FDIO.writeAll(writeFD, UnsafeRawBufferPointer(rebasing: $0[..<n])) }
-            if !sent { stopOnQueue(); return }
+            if !sent { return false }
         }
+        return true
     }
 
     /// Stop tailing. The write end closes, so the store sees EOF and detaches itself.
     func stop() { queue.async { self.stopOnQueue() } }
 
     private func stopOnQueue() {
+        // One last read first: the VM's final bytes (a kernel panic, the shutdown tail) land
+        // in the file just before the stop, and the vnode event for them may not have been
+        // delivered yet. A failure here changes nothing — everything is closed below anyway.
+        drain()
         if let source {
             source.cancel()   // its cancel handler closes the file fd
             self.source = nil
@@ -74,5 +81,17 @@ final class ConsoleTail: @unchecked Sendable {
         }
         fileFD = -1   // `drain`'s guard: no further reads
         if writeFD >= 0 { close(writeFD); writeFD = -1 }
+    }
+
+    /// A tail dropped without `stop()` must not leak its fds or leave the store's reader open
+    /// forever (the write end would never close, so it never sees EOF). Every block queued on
+    /// `queue` holds `self` strongly, so nothing else can be touching these fields now.
+    deinit {
+        if let source {
+            source.cancel()
+        } else if fileFD >= 0 {
+            close(fileFD)
+        }
+        if writeFD >= 0 { close(writeFD) }
     }
 }

@@ -9,6 +9,48 @@ import VeloxCore
     resolverPlanTruthTable()
     resolverFileStateTests()
     resolverWiringPins()
+    portHelperDeclineTests()
+}
+
+/// A declined admin prompt lasts the process, not one boot: every engine boot makes its own
+/// `PortHelperManager`, so a per-instance flag re-prompted on each nap wake, Restart and
+/// workspace switch. Only an explicit user action lifts it. No install is attempted here.
+@MainActor private func portHelperDeclineTests() {
+    section("Container DNS: porthelper decline is process-wide")
+    let was = PortHelperManager.isDeclined
+    defer { if was { PortHelperManager.recordDecline() } else { PortHelperManager.clearDecline() } }
+    PortHelperManager.clearDecline()
+    check(!PortHelperManager.isDeclined, "starts undeclined")
+    PortHelperManager.recordDecline()
+    _ = PortHelperManager()   // the next boot's manager
+    check(PortHelperManager.isDeclined, "a new manager (next boot) still sees the decline")
+    PortHelperManager.clearDecline()
+    check(!PortHelperManager.isDeclined, "an explicit retry lifts it")
+
+    let root = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
+        .appendingPathComponent("../../Sources").standardizedFileURL
+    func source(_ rel: String) -> String {
+        (try? String(contentsOf: root.appendingPathComponent(rel), encoding: .utf8)) ?? ""
+    }
+    let helper = source("VeloxCore/Proxy/PortHelper.swift")
+    check(!helper.contains("private var declined"), "no per-instance decline flag")
+    check(helper.contains("if installDeclined.value { return nil }"), "install claim honours the decline")
+    let app = source("VeloxApp/State/EngineController.swift")
+    check(app.components(separatedBy: "PortHelperManager.clearDecline()").count == 2,
+          "the app lifts the decline in exactly one place")
+    if let retry = app.range(of: "func retryContainerDNS() {") {
+        let body = app[retry.upperBound...].prefix(120)
+        check(body.contains("PortHelperManager.clearDecline()"), "Settings' Install/Retry lifts it")
+    } else { check(false, "retryContainerDNS present") }
+    let cli = source("velox/main.swift")
+    if let on = cli.range(of: "case \"on\", \"enable\":"),
+       let off = cli.range(of: "case \"off\", \"disable\":", range: on.upperBound..<cli.endIndex) {
+        check(cli[on.upperBound..<off.lowerBound].contains("PortHelperManager.clearDecline()"),
+              "`velox dns on` lifts it")
+    } else { check(false, "`velox dns on` case present") }
+    check(cli.components(separatedBy: "PortHelperManager.clearDecline()").count == 2,
+          "the CLI lifts it only for `velox dns on`")
+    check(!source("VeloxCore/VM/EngineRuntime.swift").contains("clearDecline"), "an engine boot never lifts it")
 }
 
 /// Source-pinned: every engine start reads the saved setting, so "off" is never undone by a boot.

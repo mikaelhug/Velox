@@ -34,9 +34,6 @@ public protocol PrivilegedPortBinder: AnyObject, Sendable {
 
 public final class PortHelperManager: PrivilegedPortBinder, @unchecked Sendable {
     private let lock = NSLock()
-    /// Set once the user dismisses the auth prompt — so a published <1024 port doesn't
-    /// re-prompt on every subsequent Docker event this session.
-    private var declined = false
     /// The most recent desired port sets, so a post-install reconcile applies current
     /// state rather than a stale snapshot from whichever event triggered the install.
     private var latestTCP: Set<PublishedPort> = []
@@ -173,34 +170,40 @@ public final class PortHelperManager: PrivilegedPortBinder, @unchecked Sendable 
 
     /// Ensure the helper is installed and running, prompting for admin authorization
     /// once if needed. Single-flight across the whole process (see `installInFlight`);
-    /// never re-prompts after this manager saw a decline.
+    /// never re-prompts in this process after a decline (see `installDeclined`).
     public func ensureInstalled() async -> Bool {
         if PortHelperInstaller.isInstalledAndCurrent() { return true }
-        guard let task = claimInstallTask() else { return false }
+        guard let task = Self.claimInstallTask() else { return false }
         let ok = await task.value
-        if !ok { markDeclined() }
+        if !ok { Self.recordDecline() }
         return ok
     }
 
-    private func markDeclined() {
-        lock.lock(); declined = true; lock.unlock()
-    }
-
-    /// The process-wide in-flight install. A process holds several managers (the engine
-    /// runtime's, the app's DNS one, the fresh one an explicit retry makes); a per-instance
-    /// slot let each open its own `osascript` admin prompt at once, breaking the single
-    /// prompt. Every manager joins this one task; `declined` stays per instance so an
-    /// explicit retry through a new manager can still re-prompt after a decline.
+    /// The process-wide in-flight install. A process holds several managers (one per engine
+    /// boot, the app's DNS one); a per-instance slot let each open its own `osascript` admin
+    /// prompt at once, breaking the single prompt. Every manager joins this one task.
     private static let installInFlight = Locked<Task<Bool, Never>?>(nil)
 
-    /// The in-flight (or freshly started) install task, or nil if this manager already
-    /// saw a decline. Synchronous, so no lock is ever held across an await.
-    private func claimInstallTask() -> Task<Bool, Never>? {
-        lock.lock()
-        let wasDeclined = declined
-        lock.unlock()
-        if wasDeclined { return nil }
-        return Self.installInFlight.withLock { slot in
+    /// The user dismissed the admin prompt (or the install failed) in this process. Process-wide,
+    /// not per manager: `EngineRuntime` makes a manager per boot, so a per-instance flag
+    /// re-prompted on every nap wake, Restart and workspace switch. Cleared only by an explicit
+    /// user action (`clearDecline()`); until then the host degrades silently (pillar 2).
+    private static let installDeclined = Locked(false)
+
+    /// Whether an install would be offered (false after a decline, until `clearDecline()`).
+    package static var isDeclined: Bool { installDeclined.value }
+
+    package static func recordDecline() { installDeclined.value = true }
+
+    /// An explicit user request to install (Settings' Install/Retry, `velox dns on`): the next
+    /// `ensureInstalled()` may show the admin prompt again. Never call this from a boot path.
+    public static func clearDecline() { installDeclined.value = false }
+
+    /// The in-flight (or freshly started) install task, or nil after a decline in this
+    /// process. Synchronous, so no lock is ever held across an await.
+    private static func claimInstallTask() -> Task<Bool, Never>? {
+        if installDeclined.value { return nil }
+        return installInFlight.withLock { slot in
             if let existing = slot { return existing }
             let task = Task<Bool, Never> {
                 let ok = await PortHelperInstaller.install()

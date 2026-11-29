@@ -1,6 +1,7 @@
 import AppKit
 import SwiftUI
 import UserNotifications
+import VeloxCore
 
 /// Which VM a machine window shows. Codable + Hashable for `WindowGroup(for:)`: SwiftUI
 /// restores open VM windows across launches by this value, so it carries only the stable id.
@@ -78,18 +79,90 @@ enum AppPresence {
 
     // MARK: - Policy
 
+    /// A window background mode closes: every titled, non-panel window that is open — on
+    /// screen, minimized, or behind a hidden app. Unlike `isUserWindow` this can't require
+    /// `isVisible`: a minimized window, and every window of a hidden app, reports false, and
+    /// left open it keeps its VM view bound (sampler, USB holds) and reappears later. Borderless
+    /// helpers (the thumbnailer's host window, the status item) have `canBecomeMain == false`.
+    /// Without the hidden/minimized cases, `isVisible` still excludes a window SwiftUI already
+    /// closed but keeps in `NSApp.windows`.
+    private static func isOpenUserWindow(_ window: NSWindow) -> Bool {
+        !(window is NSPanel) && window.canBecomeMain
+            && (window.isVisible || window.isMiniaturized || NSApp.isHidden)
+    }
+
     /// Background mode: close every window (VMs and their adaptors live in the sessions, so a
     /// VM window closing never stops its VM) and drop the Dock icon.
+    ///
+    /// A window with unapplied edits (`isDocumentEdited`, set by VM Settings' dirty-close
+    /// guard) is closed with `performClose`, so its `windowShouldClose` asks Apply / Discard /
+    /// Cancel — a bare `close()` skips the delegate and drops the edits. While one is still
+    /// asking, Velox stays a regular app with that window in front; the next ⌘Q (after Apply
+    /// or Discard closed it) finishes the move to the background.
     static func enterBackground() {
-        showBackgroundNoticeOnce()   // first: an alert must come before the windows close
-        for window in NSApp.windows where isUserWindow(window) { window.close() }
+        // `close()` posts `willClose` synchronously, so this records exactly which windows
+        // actually closed — a guarded `performClose` that asked instead posts nothing.
+        let closed = ClosedWindows()
+        let token = NotificationCenter.default.addObserver(
+            forName: NSWindow.willCloseNotification, object: nil, queue: nil
+        ) { note in
+            guard let window = note.object as? NSWindow else { return }
+            let id = ObjectIdentifier(window)
+            MainActor.assumeIsolated { _ = closed.ids.insert(id) }
+        }
+        let windows = NSApp.windows.filter(isOpenUserWindow)
+        for window in windows {
+            if window.isDocumentEdited { window.performClose(nil) } else { window.close() }
+        }
+        NotificationCenter.default.removeObserver(token)
+
+        let asking = windows.filter { !closed.ids.contains(ObjectIdentifier($0)) }
+        guard asking.isEmpty else {
+            // Bring the question where the user can answer it: a hidden app or a minimized
+            // window would hold it out of sight.
+            if NSApp.isHidden { NSApp.unhide(nil) }
+            for window in asking where window.isMiniaturized { window.deminiaturize(nil) }
+            asking.first?.makeKeyAndOrderFront(nil)
+            NSApp.activate()
+            Log.info("quit: unapplied VM settings — asking before going to the background")
+            return
+        }
+        // Only a quit that really goes to the background explains itself — not one held by a
+        // settings question. While Velox is still regular and active, so the alert comes front.
+        showBackgroundNoticeOnce()
         NSApp.setActivationPolicy(.accessory)
         isInBackground = true
+        resignActive()
+    }
+
+    /// Give the front to the next app. An `.accessory` app that is still active keeps its main
+    /// menu and key focus with no window left, so a second ⌘Q would reach Velox and be read as
+    /// the user insisting (`quitCameFromBackground`) — settling every VM the policy said to keep.
+    /// Deactivating, not `hide`: a hidden app also holds back the windows it orders front, and
+    /// the menu-bar panel must keep opening. After the terminate reply, so AppKit has finished
+    /// the ⌘Q (menu flash, Apple event) that is still on the stack; skipped when a window came
+    /// back first.
+    private static func resignActive() {
+        DispatchQueue.main.async {
+            MainActor.assumeIsolated {
+                guard isInBackground, NSApp.isActive else { return }
+                NSApp.deactivate()
+            }
+        }
+    }
+
+    /// Windows that posted `willClose` during `enterBackground`'s close pass.
+    private final class ClosedWindows: @unchecked Sendable {
+        /// Touched only on the main actor (the observer is synchronous, posted from main).
+        var ids: Set<ObjectIdentifier> = []
     }
 
     /// Back to a normal app with a Dock icon. Called before opening any window.
     static func comeForward() {
         if NSApp.activationPolicy() != .regular { NSApp.setActivationPolicy(.regular) }
+        // A window ordered front by a hidden app stays out of sight (⌘H, then ⌘Q, then a
+        // window from the menu bar).
+        if NSApp.isHidden { NSApp.unhide(nil) }
         isInBackground = false
     }
 
@@ -171,7 +244,10 @@ enum AppPresence {
     nonisolated private static func readNotificationSettings() {
         guard Bundle.main.bundleIdentifier != nil else { return }
         UNUserNotificationCenter.current().getNotificationSettings { settings in
-            let allowed = [.authorized, .provisional].contains(settings.authorizationStatus)
+            // Only a notification that shows: `.provisional` delivers quietly to Notification
+            // Center, and banners/alerts turned off show nothing — both fall back to the alert.
+            let allowed = settings.authorizationStatus == .authorized
+                && settings.alertSetting == .enabled && settings.alertStyle != .none
             Task { @MainActor in notificationsAllowed = allowed }
         }
     }

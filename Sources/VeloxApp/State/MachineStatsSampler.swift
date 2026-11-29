@@ -18,6 +18,12 @@ import VeloxCore
 /// process leaving is its own event: one `DispatchSource` exit watch per process. A service
 /// name that resolves late is its own event too: KVO on that app's `localizedName`. The tick
 /// measures; it never discovers or names.
+///
+/// **A young unclassified process is pending, not "Other".** The appearance KVO fires before
+/// VZ hands the new process its disks, so its first fd scan finds no owner — an engine start,
+/// a Velox VM boot, a UTM VM. Such a process stays in `processes` (exit watch, stats) but gets
+/// no Other Apps row; one bounded re-discovery on a backoff re-classifies it
+/// (`VMClassificationSettle`) and ends with its window.
 @MainActor
 @Observable
 final class MachineStatsSampler: Retainable {
@@ -32,6 +38,10 @@ final class MachineStatsSampler: Retainable {
     private(set) var processes: [VMProcess] = []
     /// `processes` by key, for per-cell lookups.
     private var processIndex: [VMProcessKey: VMProcess] = [:]
+    /// Same-user processes still waiting for VZ to hand them their disks
+    /// (`VMClassificationSettle.isPending`): kept out of the Other Apps rows until classified
+    /// or aged out.
+    private(set) var pendingKeys: Set<VMProcessKey> = []
     /// Other apps' VMs as rows, rebuilt only when processes, names or the context change.
     private var foreignRows: [VMProcessKey: ForeignMachine] = [:]
     /// Latest sample per process. Published at most once per tick.
@@ -52,6 +62,9 @@ final class MachineStatsSampler: Retainable {
 
     @ObservationIgnored private var gate: RetainGate!
     @ObservationIgnored private var tick: Task<Void, Never>?
+    /// The one scheduled re-discovery for pending processes (`scheduleSettle`).
+    @ObservationIgnored private var settle: Task<Void, Never>?
+    @ObservationIgnored private var settleDue: Date?
     @ObservationIgnored private var raw: [VMProcessKey: VMProcessUsage] = [:]
     @ObservationIgnored private var exitWatches: [VMProcessKey: ProcessExitWatch] = [:]
     @ObservationIgnored private var appsObservation: NSKeyValueObservation?
@@ -88,37 +101,100 @@ final class MachineStatsSampler: Retainable {
         gate = RetainGate(
             onActive: { [weak self] in self?.becameActive() },
             onIdle: { [weak self] in self?.becameIdle() })
+        // The measuring retains' grace ended: stop the tick (a presence retain may hold `gate`).
+        measureGate = RetainGate(
+            onActive: {},
+            onIdle: { [weak self] in self?.updateTick() })
     }
 
     var isActive: Bool { gate.isActive }
 
-    /// What a retain wants measured: every VM, or only Velox's own (the menu bar's VMs tab).
-    enum Scope { case all, veloxMachines }
+    /// What a retain wants: every VM measured, only Velox's own (the engine and Velox VMs —
+    /// the menu bar's VMs tab), or presence only — the process list kept current (triggers
+    /// armed, discovery run) with nothing sampled, for `engineRunsElsewhere` in the sidebar and
+    /// the menu-bar header. A presence-only retain adds no 1 Hz tick.
+    enum Scope: Hashable { case all, velox, presence }
 
-    /// Retains of `.all`. While none is held, other apps' VMs are neither sampled nor named.
-    @ObservationIgnored private var allRetains = 0
-    private var scope: Scope { allRetains > 0 ? .all : .veloxMachines }
+    /// Outstanding retains by scope. Two `RetainGate`s hold the totals and their grace:
+    /// `gate` (any retain: triggers armed, discovery) and `measureGate` (measuring retains:
+    /// the tick), so a presence retain never keeps the tick alive and a pane switch inside the
+    /// grace neither stops the tick nor drops the baselines.
+    struct Retains: Equatable {
+        private(set) var counts: [Scope: Int] = [:]
+        /// The measured scope of the last retain set that had one, kept through
+        /// `measureGate`'s grace.
+        private var lingering: Scope?
+
+        mutating func add(_ scope: Scope) {
+            counts[scope, default: 0] += 1
+            if let held { lingering = held }
+        }
+
+        mutating func remove(_ scope: Scope) {
+            counts[scope] = max(0, counts[scope, default: 0] - 1)
+            if let held { lingering = held }
+        }
+
+        /// Any retain at all: the discovery triggers are armed (before `gate`'s grace).
+        var isArmed: Bool { counts.values.contains { $0 > 0 } }
+
+        /// The widest measured scope a held retain asks for.
+        var held: Scope? {
+            if counts[.all, default: 0] > 0 { return .all }
+            if counts[.velox, default: 0] > 0 { return .velox }
+            return nil
+        }
+
+        /// What is measured: the held scope, else the last one while `measuring`
+        /// (`measureGate` still in its grace), else nothing — presence only, or idle.
+        func measured(measuring: Bool) -> Scope? { held ?? (measuring ? lingering : nil) }
+
+        /// The one rule for which processes are measured (tick, sample, baselines).
+        func measures(isVelox: Bool, isOtherUser: Bool, measuring: Bool) -> Bool {
+            guard !isOtherUser, let scope = measured(measuring: measuring) else { return false }
+            return scope == .all || isVelox
+        }
+    }
+
+    @ObservationIgnored private var retains = Retains()
+    @ObservationIgnored private var measureGate: RetainGate!
+
+    private var measuredScope: Scope? { retains.measured(measuring: measureGate.isActive) }
+
+    private func isMeasured(_ process: VMProcess) -> Bool {
+        retains.measures(isVelox: process.owner.isVelox, isOtherUser: process.isOtherUser,
+                         measuring: measureGate.isActive)
+    }
 
     func retain() { retain(scope: .all) }
     func release() { release(scope: .all) }
 
     func retain(scope: Scope) {
-        if scope == .all {
-            allRetains += 1
-            // Widened while already active: name the foreign VMs the narrow scope skipped.
-            if allRetains == 1, gate.isActive {
-                resolveServiceNames(in: processes)
-                rebuildForeignRows()
-                updateTick()
-            }
-        }
+        let before = measuredScope
+        retains.add(scope)
         gate.retain()
+        if scope != .presence { measureGate.retain() }
+        scopeChanged(from: before)
     }
 
     func release(scope: Scope) {
-        if scope == .all { allRetains -= 1 }
+        let before = measuredScope
+        retains.remove(scope)
         gate.release()
-        if scope == .all, allRetains == 0, gate.isActive { updateTick() }
+        if scope != .presence { measureGate.release() }
+        scopeChanged(from: before)
+    }
+
+    /// Widened or narrowed while already active: name the foreign VMs the narrow scope
+    /// skipped, and start or stop the tick now rather than at the next discovery.
+    private func scopeChanged(from before: Scope?) {
+        let now = measuredScope
+        guard now != before, gate.isActive else { return }
+        if now == .all {
+            resolveServiceNames(in: processes)
+            rebuildForeignRows()
+        }
+        updateTick()
     }
 
     /// A `Retainable` handle for `View.retaining` that retains with `scope`.
@@ -151,6 +227,7 @@ final class MachineStatsSampler: Retainable {
     }
 
     private func becameIdle() {
+        cancelSettle()
         updateTick()
         disarmAppearanceTrigger()
         if let activationObserver { NotificationCenter.default.removeObserver(activationObserver) }
@@ -234,7 +311,9 @@ final class MachineStatsSampler: Retainable {
         raw = raw.filter { keys.contains($0.key) }
         let kept = usage.filter { keys.contains($0.key) }
         if kept.count != usage.count { usage = kept }
-        if scope == .all { resolveServiceNames(in: found) }
+        let pending = Set(found.filter { VMClassificationSettle.isPending($0, now: Date()) }.map(\.key))
+        if pending != pendingKeys { pendingKeys = pending }
+        if measuredScope == .all { resolveServiceNames(in: found) }
         let changed = found != processes
         if changed {
             processes = found
@@ -243,6 +322,35 @@ final class MachineStatsSampler: Retainable {
         rebuildForeignRows()
         if changed { onProcessesChanged?() }
         updateTick()
+        scheduleSettle()
+    }
+
+    /// Arm the one re-discovery the pending processes need next, or end it when none is
+    /// pending. Re-armed by the `adopt` it triggers, so the backoff walks itself to the window.
+    private func scheduleSettle() {
+        guard gate.isActive, !pendingKeys.isEmpty,
+              let delay = VMClassificationSettle.nextDelay(
+                processes.filter { pendingKeys.contains($0.key) }, now: Date())
+        else { cancelSettle(); return }
+        // Keep an armed one that fires no later than needed (it re-arms after its discovery);
+        // a new arrival due sooner than an older process's slow tail replaces it.
+        let due = Date().addingTimeInterval(delay)
+        if settle != nil, let settleDue, settleDue <= due { return }
+        cancelSettle()
+        settleDue = due
+        settle = Task { [weak self] in
+            try? await Task.sleep(for: .seconds(delay), tolerance: .milliseconds(50))
+            guard !Task.isCancelled, let self else { return }
+            self.settle = nil
+            self.settleDue = nil
+            self.discover()
+        }
+    }
+
+    private func cancelSettle() {
+        settle?.cancel()
+        settle = nil
+        settleDue = nil
     }
 
     nonisolated private static func watchExit(_ key: VMProcessKey, queue: DispatchQueue,
@@ -264,6 +372,7 @@ final class MachineStatsSampler: Retainable {
         serviceNames[key] = nil
         nameAttempts[key] = nil
         nameObservations.removeValue(forKey: key)?.invalidate()
+        if pendingKeys.remove(key) != nil, pendingKeys.isEmpty { cancelSettle() }
         let remaining = processes.filter { $0.key != key }
         guard remaining.count != processes.count else { return }
         processes = remaining
@@ -277,8 +386,7 @@ final class MachineStatsSampler: Retainable {
 
     /// Run the ~1 Hz sample exactly while retained with something to measure.
     private func updateTick() {
-        let all = scope == .all
-        let wanted = isActive && processes.contains { !$0.isOtherUser && (all || $0.owner.isVeloxMachine) }
+        let wanted = isActive && processes.contains(where: isMeasured)
         if wanted, tick == nil {
             sample()
             tick = Task { [weak self] in
@@ -297,9 +405,12 @@ final class MachineStatsSampler: Retainable {
     }
 
     private func sample() {
-        let all = scope == .all
-        var next = all ? usage : usage.filter { processIndex[$0.key]?.owner.isVeloxMachine == true }
-        for process in processes where !process.isOtherUser && (all || process.owner.isVeloxMachine) {
+        // Out of scope = not measured: drop its baseline too, so the first reading after the
+        // scope widens again is a fresh one-tick delta, not an average over the whole gap.
+        func inScope(_ key: VMProcessKey) -> Bool { processIndex[key].map(isMeasured) ?? false }
+        raw = raw.filter { inScope($0.key) }
+        var next = usage.filter { inScope($0.key) }
+        for process in processes where isMeasured(process) {
             guard let now = VMProcessProbe.usage(process.pid) else { continue }
             let cpu = raw[process.key].map { VMProcessProbe.cpuPercent(from: $0, to: now) }
             raw[process.key] = now
@@ -317,10 +428,12 @@ final class MachineStatsSampler: Retainable {
     /// after `nameAttemptCap` tries. A still-unresolved one gets a `localizedName` KVO, so its
     /// late name arrives as an event instead of being re-read on a timer (§8).
     private func resolveServiceNames(in found: [VMProcess]) {
-        let keys = Set(found.map(\.key))
-        var next = serviceNames.filter { keys.contains($0.key) }
-        nameAttempts = nameAttempts.filter { keys.contains($0.key) }
-        for (key, observation) in nameObservations where !keys.contains(key) {
+        // Only other apps' VMs are named: a pending process that turned out to be Velox's
+        // (the engine, a Velox VM) drops its name state like one that left.
+        let foreign = Set(found.filter { !$0.owner.isVelox }.map(\.key))
+        var next = serviceNames.filter { foreign.contains($0.key) }
+        nameAttempts = nameAttempts.filter { foreign.contains($0.key) }
+        for (key, observation) in nameObservations where !foreign.contains(key) {
             observation.invalidate()
             nameObservations[key] = nil
         }
@@ -369,7 +482,7 @@ final class MachineStatsSampler: Retainable {
     /// Re-derive the Other Apps rows. Published only when one actually changed.
     private func rebuildForeignRows() {
         var next: [VMProcessKey: ForeignMachine] = [:]
-        for process in processes where !process.owner.isVelox {
+        for process in processes where !process.owner.isVelox && !pendingKeys.contains(process.key) {
             next[process.key] = ForeignMachines.row(process, serviceName: serviceNames[process.key],
                                                     tartHome: tartHome)
         }
@@ -398,15 +511,8 @@ final class MachineStatsSampler: Retainable {
     /// Where Tart keeps its VMs, as the last discovery classified them.
     private var tartHome: String? { ownerContext?.tartHome }
 
-    /// Other apps' VMs (UTM, Tart, …): read-only rows.
+    /// Other apps' VMs (UTM, Tart, …): read-only rows. A pending process is not one yet.
     var foreignProcesses: [VMProcess] {
-        processes.filter { !$0.owner.isVelox }
-    }
-}
-
-private extension VMOwner {
-    var isVeloxMachine: Bool {
-        if case .veloxMachine = self { return true }
-        return false
+        processes.filter { !$0.owner.isVelox && !pendingKeys.contains($0.key) }
     }
 }

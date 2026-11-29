@@ -53,8 +53,10 @@ struct EngineControl {
         return nil
     }
 
-    /// `runsElsewhere`: shown as a blocked Stop, since this app can't stop it.
-    init?(_ engine: EngineController, runsElsewhere: Bool = false) {
+    /// `runsElsewhere` (`MachineController.engineRunsElsewhere`): shown as a blocked Stop, since
+    /// this app can't stop it. Required, so no call site can offer a Start that `InstanceLock`
+    /// would refuse.
+    init?(_ engine: EngineController, runsElsewhere: Bool) {
         if engine.isEngineOwned || engine.state.isBusy { return nil }
         self.engine = engine
         if runsElsewhere {

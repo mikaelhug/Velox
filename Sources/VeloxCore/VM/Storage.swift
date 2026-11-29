@@ -372,6 +372,48 @@ public enum Storage {
             .totalFileAllocatedSize ?? 0)
     }
 
+    /// `url`'s logical size (what a copy costs on a volume without sparse files); 0 when it
+    /// can't be read.
+    public static func logicalBytes(_ url: URL) -> Int64 {
+        Int64((try? url.resourceValues(forKeys: [.fileSizeKey]))?.fileSize ?? 0)
+    }
+
+    /// What the volume holding `url` (or its nearest existing ancestor) can store, for a copy
+    /// of raw sparse disk images onto it.
+    public struct VolumeFileLimits: Sendable, Equatable {
+        /// Holes stay holes (APFS, HFS+ does not): a sparse disk costs only its written blocks.
+        /// False on FAT32, exFAT and HFS+, where every disk costs its full logical size.
+        public let supportsSparseFiles: Bool
+        /// The largest file the volume can hold (FAT32: 4 GiB − 1), or nil when unknown.
+        public let maxFileSize: Int64?
+
+        public init(supportsSparseFiles: Bool, maxFileSize: Int64?) {
+            self.supportsSparseFiles = supportsSparseFiles
+            self.maxFileSize = maxFileSize
+        }
+
+        /// What `file` costs on this volume: its allocated bytes when holes survive the copy,
+        /// else its logical size.
+        public func bytesNeeded(for file: URL) -> Int64 {
+            supportsSparseFiles ? Storage.allocatedBytes(file) : Storage.logicalBytes(file)
+        }
+
+        /// Whether a file of `bytes` (logical) fits under `maxFileSize`.
+        public func canHold(fileOfSize bytes: Int64) -> Bool {
+            maxFileSize.map { bytes <= $0 } ?? true
+        }
+    }
+
+    /// One read of the volume's sparse-file support and maximum file size. An unreadable
+    /// volume reports no sparse support (the conservative space figure) and no size limit.
+    public static func volumeFileLimits(at url: URL) -> VolumeFileLimits {
+        let dir = Paths.nearestExisting(url)
+        let vals = try? dir.resourceValues(forKeys: [.volumeSupportsSparseFilesKey,
+                                                     .volumeMaximumFileSizeKey])
+        return VolumeFileLimits(supportsSparseFiles: vals?.volumeSupportsSparseFiles ?? false,
+                                maxFileSize: vals?.volumeMaximumFileSize.map(Int64.init))
+    }
+
     /// Exclude (or include) `url` from Time Machine. Sticky on a folder, so it follows a move.
     public static func setExcludedFromBackup(_ url: URL, _ excluded: Bool) {
         var u = url

@@ -24,11 +24,13 @@ extension MachineSession {
 
     private func runInstall(_ source: MacSource, provisioning: MacInstaller.Provisioning?) async {
         generation &+= 1
-        error = nil
+        error = nil; notice = nil
         installing = true
         installStarted = Date()
         installPhase = .preparing
         state = .installing
+        // Counted as running for the install: menu bar badge, App Nap hold, quit notice.
+        controller?.recount()
         let installed = await performInstall(source)
         // The run lock goes only once the VM is confirmed down (`failStart`'s rule, §11): a
         // failed or cancelled install can leave the machine up, and VMManager parks its stop
@@ -53,6 +55,7 @@ extension MachineSession {
         installerStarted = false
         runLock?.release(); runLock = nil
         state = hasSavedState ? .suspended : .stopped   // cached; the refresh re-reads it
+        controller?.recount()
         refreshBundleFacts()
         // Installed (`installCompletedAt` is on disk): boot it.
         guard installed else { return }
@@ -75,9 +78,14 @@ extension MachineSession {
             case .ipsw(let url): image = try await MacInstaller.load(ipsw: url)
             }
             try Task.checkCancellation()
+            // Refuse an image this VM can't take before fetching ~15 GB of it; `prepare`
+            // re-checks against the spec on disk.
+            try MacInstaller.checkRequirements(spec: spec, image: image)
             if !image.url.isFileURL { installPhase = .downloading(nil) }
             downloading = true
             defer { downloading = false; downloadDetail = nil }
+            // Holds a cached image's lock from its verification until `install` returns, so a
+            // Settings → Clear in between can't unlink it; released here if `install` never runs.
             let ipsw = try await MacInstaller.cachedRestoreImage(
                 image, progress: Self.progressHop(self) { session, p in
                     // A hop that lands after the download ended is stale.
@@ -91,6 +99,7 @@ extension MachineSession {
                     let done = Format.bytes(p.written)
                     session.downloadDetail = p.total.map { $0 > 0 ? "\(done) of \(Format.bytes($0))" : done } ?? done
                 })
+            defer { ipsw.release() }
             downloading = false; downloadDetail = nil
             try Task.checkCancellation()
             guard let held = runLock else { throw VeloxError.machine("Not running.") }
@@ -102,12 +111,28 @@ extension MachineSession {
             installPhase = .preparing
             installerStarted = true
             spec = try await MacInstaller.install(
-                spec: prepared, bundle: bundle, restoreImageAt: ipsw, manager: manager,
+                spec: prepared, bundle: bundle, restoreImage: ipsw, manager: manager,
                 progress: Self.progressHop(self) { session, p in
-                    if p > 0 { session.installPhase = .installing(p) }
+                    guard p > 0 else { return }
+                    let first: Bool
+                    if case .installing? = session.installPhase { first = false } else { first = true }
+                    session.installPhase = .installing(p)
+                    // The installer's VM process exists by its first progress: match it to this
+                    // VM now (discovery otherwise runs per start, `sessionDidStart`).
+                    if first, let sampler = session.controller?.sampler, sampler.isActive {
+                        sampler.discover()
+                    }
                 })
         } catch {
-            self.error = Task.isCancelled ? MacInstaller.canceledMessage : VeloxError.brief(error)
+            // A cancel is the user's choice, not a failure: no `error`, so the VM reads
+            // "Not Installed" rather than a red Error.
+            // (`cancelInstall` cancels this task, so every cancel path — catalog, download,
+            // installer — lands here with the task cancelled.)
+            if Task.isCancelled || error is CancellationError {
+                notice = MacInstaller.canceledMessage
+            } else {
+                self.error = VeloxError.brief(error)
+            }
             return false
         }
         return true

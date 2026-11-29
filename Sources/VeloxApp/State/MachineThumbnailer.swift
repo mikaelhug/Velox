@@ -34,6 +34,9 @@ final class MachineThumbnailer {
         let view: VZVirtualMachineView
         let screen: MachineScreen
         let boot: Date
+        /// The session the screen resolves its thumbnail URL through. A VM removed and added
+        /// back keeps its id but is a new session: its screen is never reused.
+        let owner: ObjectIdentifier
     }
 
     @ObservationIgnored private weak var controller: MachineController?
@@ -127,11 +130,13 @@ final class MachineThumbnailer {
             // Still wanted for this boot, and no window took over meanwhile.
             guard let session, let adaptor, self.windowScreens[id] == nil, session.isLive,
                   session.startedAt == boot, self.binding[id] == boot else { return }
-            self.bindOffscreen(id, adaptor: adaptor, boot: boot, url: session.bundle.thumbnailURL)
+            self.bindOffscreen(session, adaptor: adaptor, boot: boot)
         }
     }
 
-    private func bindOffscreen(_ id: String, adaptor: VZVirtualMachineViewAdaptor, boot: Date, url: URL) {
+    private func bindOffscreen(_ session: MachineSession, adaptor: VZVirtualMachineViewAdaptor, boot: Date) {
+        let id = session.id, owner = ObjectIdentifier(session)
+        if let current = offscreen[id], current.owner != owner { dropOffscreen(id) }
         let view: VZVirtualMachineView
         let screen: MachineScreen
         if let current = offscreen[id] {
@@ -142,11 +147,15 @@ final class MachineThumbnailer {
             view.automaticallyReconfiguresDisplay = false
             view.capturesSystemKeys = false
             hostWindow().contentView?.addSubview(view)
-            screen = MachineScreen(machineID: id, thumbnailURL: url)
+            // Resolved per capture: a VM moved while it runs keeps saving into its new bundle.
+            let fallback = session.bundle.thumbnailURL
+            screen = MachineScreen(machineID: id) { [weak session] in
+                session?.bundle.thumbnailURL ?? fallback
+            }
             screen.view = view
         }
         view.adaptor = adaptor
-        offscreen[id] = Offscreen(view: view, screen: screen, boot: boot)
+        offscreen[id] = Offscreen(view: view, screen: screen, boot: boot, owner: owner)
     }
 
     private func dropOffscreen(_ id: String) {

@@ -21,7 +21,10 @@ struct MachineSettingsHost: View {
     var body: some View {
         Group {
             if let session = machines.session(target.machineID) {
+                // Identity is the session object: a VM removed and added back (same id)
+                // gets fresh edit state, never the old session's draft.
                 MachineSettingsView(session: session, controller: machines)
+                    .id(ObjectIdentifier(session))
             } else if machines.hasLoaded {
                 ContentUnavailableView("Not Found", systemImage: "questionmark.square.dashed")
             } else {
@@ -619,17 +622,16 @@ struct MachineSettingsView: View {
                 }
             },
             set: { choice in
+                let n = spec.wrappedValue.network
+                let base = model.baseline?.network
                 switch choice {
                 case .nat:
-                    spec.wrappedValue.network.mode = .nat
+                    spec.wrappedValue.network = n.choosing(.nat, baseline: base)
                 case .vmnet(let id):
-                    spec.wrappedValue.network.mode = .vmnet
-                    spec.wrappedValue.network.networkID = id
+                    spec.wrappedValue.network = n.choosing(.vmnet, networkID: id, baseline: base)
                 case .bridged:
-                    spec.wrappedValue.network.mode = .bridged
-                    if spec.wrappedValue.network.bridgeInterface == nil {
-                        spec.wrappedValue.network.bridgeInterface = model.bridges.first?.id
-                    }
+                    spec.wrappedValue.network = n.choosing(
+                        .bridged, defaultBridge: model.bridges.first?.id, baseline: base)
                 }
             })
     }
@@ -638,6 +640,7 @@ struct MachineSettingsView: View {
         let net = spec.wrappedValue.network
         let bridged = BridgedNetworking.availability
         let joined = net.mode == .vmnet ? model.networks.first { $0.id == net.networkID } : nil
+        let bridgeConnected = net.bridgeInterface.map { id in model.bridges.contains { $0.id == id } } ?? true
         return Form {
             Section {
                 Picker("Connection", selection: nicBinding(spec)) {
@@ -660,6 +663,9 @@ struct MachineSettingsView: View {
                         ForEach(model.bridges) { iface in
                             Text(iface.label).tag(String?.some(iface.id))
                         }
+                        if let id = net.bridgeInterface, !bridgeConnected {
+                            Text("\(id) (Not Connected)").tag(String?.some(id))
+                        }
                     }
                 }
                 Button("New Network…") {
@@ -671,6 +677,7 @@ struct MachineSettingsView: View {
                     Text(unreadable).font(.caption).foregroundStyle(.red)
                         .help(model.networksErrorDetail ?? unreadable)
                 } else if let reason = bridged.reason { caption("Bridged: \(reason)") }
+                else if net.mode == .bridged, !bridgeConnected { caption("Interface not connected.") }
                 else if let joined, !joined.forwards.isEmpty { caption(MachineNetwork.forwardExposureHint) }
             }
             .disabled(locked)

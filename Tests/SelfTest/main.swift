@@ -2634,6 +2634,7 @@ do {
 }
 runSnapshotTests()
 runMachineOperationsTests()
+runMachineCreationTests()
 runMachineNetworksTests()
 // Reservations and NICs share one MAC rule (VMConfiguration.validMAC).
 equal(MachineNetwork.canonicalMAC("00:1B:63:84:45:E6"), nil,
@@ -2652,6 +2653,7 @@ runDeepLinkTests()
 runFDIOTests()
 runNameServiceTests()
 runContainerDNSTests()
+runManifestRecoveryTests()
 
 // One mechanism decides who serves the DNS port: `names.lock` (§10). The cross-process
 // claim/yield/holder handover it replaced must not creep back.

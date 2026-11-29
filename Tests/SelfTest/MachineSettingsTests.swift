@@ -73,6 +73,56 @@ import VeloxCore
         check(!hw { $0.disks[0].sizeBytes += 1 << 30 }, "a disk size in the draft is ignored")
     }
 
+    // MARK: NIC switching (no phantom hardware change)
+
+    do {
+        typealias Net = MachineSpec.NetworkSpec
+        // An inactive NIC field is not hardware: the fingerprint ignores it.
+        var nat = base
+        nat.network = Net(mode: .nat, macAddress: base.network.macAddress)
+        var stale = nat
+        stale.network.networkID = "0a0b0c0d"; stale.network.bridgeInterface = "en0"
+        equal(stale.hardwareFingerprint, nat.hardwareFingerprint, "stale inactive NIC fields ignored")
+        var vm = nat
+        vm.network = Net(mode: .vmnet, networkID: "0a0b0c0d", bridgeInterface: "en0",
+                         macAddress: nat.network.macAddress)
+        var vmClean = vm; vmClean.network.bridgeInterface = nil
+        equal(vm.hardwareFingerprint, vmClean.hardwareFingerprint, "vmnet ignores a stale bridge")
+        var vmOther = vm; vmOther.network.networkID = "01020304"
+        check(vmOther.hardwareFingerprint != vm.hardwareFingerprint, "vmnet network id is hardware")
+        var br = nat
+        br.network = Net(mode: .bridged, networkID: "0a0b0c0d", bridgeInterface: "en0",
+                         macAddress: nat.network.macAddress)
+        var brOther = br; brOther.network.bridgeInterface = "en1"
+        check(brOther.hardwareFingerprint != br.hardwareFingerprint, "bridge interface is hardware")
+        // Nil optionals are omitted, so a NAT VM's fingerprint is what it always was.
+        struct LegacyNIC: Encodable { let mode: Net.Mode; let networkID: String?; let bridge: String? }
+        let enc = JSONEncoder(); enc.outputFormatting = [.sortedKeys]
+        equal((try? enc.encode(LegacyNIC(mode: .nat, networkID: nil, bridge: nil)))
+                .flatMap { String(data: $0, encoding: .utf8) }, #"{"mode":"nat"}"#,
+              "nil NIC fields are omitted from the fingerprint JSON")
+
+        // Round trips through the picker land back on the baseline.
+        let n = nat.network
+        let viaNet = n.choosing(.vmnet, networkID: "0a0b0c0d", baseline: n).choosing(.nat, baseline: n)
+        equal(viaNet, n, "NAT → network → NAT is the baseline")
+        let viaBridge = n.choosing(.bridged, defaultBridge: "en0", baseline: n).choosing(.nat, baseline: n)
+        equal(viaBridge, n, "NAT → Bridged → NAT is the baseline")
+        equal(n.choosing(.bridged, defaultBridge: "en0", baseline: n).bridgeInterface, "en0",
+              "Bridged picks the default interface")
+        let b = br.network
+        let brTrip = b.choosing(.nat, baseline: b).choosing(.bridged, defaultBridge: "en9", baseline: b)
+        equal(brTrip, b, "Bridged → NAT → Bridged keeps the interface")
+        let v = vm.network
+        equal(v.choosing(.nat, baseline: v).choosing(.vmnet, networkID: "0a0b0c0d", baseline: v), v,
+              "network → NAT → network is the baseline")
+        equal(n.choosing(.vmnet, networkID: "x", baseline: nil).bridgeInterface, nil,
+              "no baseline clears the inactive fields")
+        var tripped = nat; tripped.network = viaBridge
+        check(!MachineSpec.settingsChangeHardware(base: nat, draft: tripped), "round trip is no hardware change")
+        check(!MachineSpec.settingsChangeHardware(base: nat, draft: stale), "stale fields are no hardware change")
+    }
+
     // MARK: editSpec
 
     guard let bundle = try? MachineStore.create(base), let created = try? bundle.loadSpec() else {

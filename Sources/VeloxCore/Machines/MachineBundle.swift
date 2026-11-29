@@ -93,18 +93,30 @@ public struct MachineBundle: Sendable, Equatable, Hashable {
     }
 
     /// The first free `<name>.veloxvm` in `directory` (`Name 2.veloxvm`, … on a clash).
-    public static func availableURL(for name: String, in directory: URL) -> URL {
-        availableURL(fileName: fileName(for: name), in: directory)
+    /// `taken`: `Paths.comparablePath`s also counted as used — see `availableURL(fileName:…)`.
+    public static func availableURL(for name: String, in directory: URL,
+                                    taken: Set<String> = []) -> URL {
+        availableURL(fileName: fileName(for: name), in: directory, taken: taken)
     }
 
     /// The first free `<fileName>.veloxvm` in `directory` (`<fileName> 2.veloxvm`, … on a
     /// clash). `fileName` is used as given (already safe, without the `.veloxvm` extension) —
     /// e.g. an existing bundle's name when relocating it.
-    public static func availableURL(fileName base: String, in directory: URL) -> URL {
+    ///
+    /// A candidate is used if it exists on disk **or** its `Paths.comparablePath` is in
+    /// `taken` — the listed VMs' paths. A "Not found" row (an unplugged drive, a bundle moved
+    /// by hand) still holds its path, so a free-on-disk name can collide with it and
+    /// `MachineStore.validate` would refuse the registration after the bundle was built.
+    public static func availableURL(fileName base: String, in directory: URL,
+                                    taken: Set<String> = []) -> URL {
         let fm = FileManager.default
+        func used(_ url: URL) -> Bool {
+            fm.fileExists(atPath: url.path)
+                || (!taken.isEmpty && taken.contains(Paths.comparablePath(url)))
+        }
         var candidate = directory.appendingPathComponent("\(base).\(pathExtension)", isDirectory: true)
         var n = 2
-        while fm.fileExists(atPath: candidate.path) {
+        while used(candidate) {
             candidate = directory.appendingPathComponent("\(base) \(n).\(pathExtension)",
                                                          isDirectory: true)
             n += 1
@@ -142,12 +154,13 @@ public struct MachineBundle: Sendable, Equatable, Hashable {
     /// Create a new bundle for `spec` in `directory`: the package folder, `Disks/` with one
     /// blank raw sparse image per disk (`Storage.createBlankDisk` — the only way a Velox disk is
     /// born, never ASIF), then `config.json`. A failure removes the folder this call created —
-    /// and only that folder.
-    public static func create(in directory: URL, spec: MachineSpec) throws -> MachineBundle {
+    /// and only that folder. `taken`: the listed VMs' comparable paths (`availableURL`).
+    public static func create(in directory: URL, spec: MachineSpec,
+                              taken: Set<String> = []) throws -> MachineBundle {
         try spec.validate()
         let fm = FileManager.default
         try fm.createDirectory(at: directory, withIntermediateDirectories: true)
-        let bundle = MachineBundle(url: availableURL(for: spec.name, in: directory))
+        let bundle = MachineBundle(url: availableURL(for: spec.name, in: directory, taken: taken))
         // No intermediate directories: the bundle folder must be new, so a failure can remove it.
         try fm.createDirectory(at: bundle.url, withIntermediateDirectories: false)
         do {

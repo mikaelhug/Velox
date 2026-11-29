@@ -90,6 +90,13 @@ extension MachineController {
             Log.warn("update: a VM copy is still running — update abandoned")
             return "Wait for the VM copy to finish."
         }
+        // A macOS install is a long download + restore the user started on purpose. A quit
+        // the user asked for may cancel it (`quitItems`), but an update is not that request:
+        // abandon the update instead (nothing was cancelled or suspended yet).
+        guard !sessionTable.values.contains(where: \.installing) else {
+            Log.warn("update: a macOS install is still running — update abandoned")
+            return "Wait for the macOS install to finish."
+        }
         Self.startGate.withLock { $0.updating = true }
         let items = quitItems(for: quitDecision(reason: .update), reason: .update)
         if !items.isEmpty {

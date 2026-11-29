@@ -48,8 +48,11 @@ struct RootView: View {
             // A pane another window asked for (the menu bar's Open Virtual Machines).
             .onChange(of: SidebarSelectionRequest.shared.pending, initial: true) { _, requested in
                 guard let requested else { return }
+                // The engine's logs live on This Mac: a request for them leaves a remote host.
+                if SidebarSelectionRequest.shared.selectsLocalHost { remotes.select(.local) }
                 selection = requested
                 SidebarSelectionRequest.shared.pending = nil
+                SidebarSelectionRequest.shared.selectsLocalHost = false
             }
             // VM prompts and failures too: `MachineController.open(_:)` reports a bad
             // .veloxvm / velox:// link and then opens the dashboard on whatever pane was last
@@ -200,7 +203,11 @@ struct RootView: View {
         switch item {
         case .machines:
             // Always This Mac, and works with the engine stopped — no `dashboard` gate.
-            MachinesView(showEngineLogs: { selection = .engineLogs })
+            // The engine row's logs are This Mac's, whichever host the sidebar had selected.
+            MachinesView(showEngineLogs: {
+                remotes.select(.local)
+                selection = .engineLogs
+            })
         case .engineLogs:
             if remotes.selection.isLocal {
                 // Always available — also shows the boot log and why a start failed.
@@ -245,11 +252,21 @@ struct RootView: View {
 final class SidebarSelectionRequest {
     static let shared = SidebarSelectionRequest()
     var pending: SidebarItem?
+    /// The request is for This Mac's own pane (the engine's logs): select the local host too.
+    var selectsLocalHost = false
     private init() {}
 
     /// Opens the dashboard on `item`.
     static func open(_ item: SidebarItem) {
+        shared.selectsLocalHost = false
         shared.pending = item
+        AppPresence.openDashboard()
+    }
+
+    /// Opens the dashboard on the Velox engine's logs, on This Mac.
+    static func openEngineLogs() {
+        shared.selectsLocalHost = true
+        shared.pending = .engineLogs
         AppPresence.openDashboard()
     }
 }
@@ -257,27 +274,35 @@ final class SidebarSelectionRequest {
 /// Compact engine status + Start/Stop control pinned to the sidebar bottom.
 struct EngineStatusBar: View {
     @Environment(EngineController.self) private var engine
+    @Environment(MachineController.self) private var machines
 
     var body: some View {
+        // The one status mapping (§10): a `velox start` engine reads Running here too, beside
+        // its blocked Stop, as it does in the VM table.
+        let status = MachineStatus.engine(engine, machines)
+        let lit = engine.state.isRunning || machines.engineRunsElsewhere
         HStack(spacing: 8) {
             Circle()
-                .fill(engine.state.tint)
+                .fill(status.tint)
                 .frame(width: 8, height: 8)
-                .shadow(color: engine.state.tint.opacity(0.6), radius: engine.state.isRunning ? 2.5 : 0)
-            Text(engine.engineOwner?.label ?? engine.state.label)
+                .shadow(color: status.tint.opacity(0.6), radius: lit ? 2.5 : 0)
+            Text(status.text)
                 .font(.callout.weight(.medium))
+                .help(status.help ?? "")
             if let fraction = engine.engineOwner?.progress {
                 // A cross-volume move or duplicate copies every used byte and can run for
                 // minutes; a bare spinner there is indistinguishable from a hang.
                 ProgressView(value: fraction)
                     .progressViewStyle(.linear)
                     .frame(width: 54)
-            } else if let control = EngineControl(engine) {
-                // Only onboarding greys Start here: a workspace error still lets Start run and
-                // report itself, while the detail pane hides Start and shows the error.
+            } else if let control = EngineControl(engine, runsElsewhere: machines.engineRunsElsewhere) {
+                // Only onboarding and a `velox start` engine grey the control here: a workspace
+                // error still lets Start run and report itself, while the detail pane hides
+                // Start and shows the error.
                 Button(control.title) { control.run() }
                     .controlSize(.small)
-                    .disabled(control.blocker == .onboarding)
+                    .disabled(control.blocker == .onboarding || control.blocker == .runsElsewhere)
+                    .help(control.reason ?? "")
             } else {
                 ProgressView().controlSize(.small)
             }
@@ -289,12 +314,16 @@ struct EngineStatusBar: View {
             RoundedRectangle(cornerRadius: 9, style: .continuous)
                 .strokeBorder(.separator, lineWidth: 0.5)
         )
+        // Always on screen in the dashboard: keeps the VM process list current (no sampling)
+        // so a `velox start` engine is seen, and Start is not offered for it, on every pane.
+        .retaining(machines.sampler.retainer(.presence))
     }
 }
 
 /// Shown in the detail pane whenever the engine isn't running.
 struct EngineDownView: View {
     @Environment(EngineController.self) private var engine
+    @Environment(MachineController.self) private var machines
     let item: SidebarItem
 
     var body: some View {
@@ -315,13 +344,15 @@ struct EngineDownView: View {
                 Text("Finish setup to boot the Velox engine.")
             } else if engine.state == .napping {
                 Text("Stopped by Resource Saver. Resumes on the next docker command.")
+            } else if machines.engineRunsElsewhere {
+                Text("Run by velox start.")
             } else {
                 Text("The Velox engine is \(engine.state.label.lowercased()). Start it to see \(item.title.lowercased()).")
             }
         } actions: {
             // Start is hidden, not greyed, while onboarding or a workspace error blocks it —
             // the description above already says why.
-            if let control = EngineControl(engine) {
+            if let control = EngineControl(engine, runsElsewhere: machines.engineRunsElsewhere) {
                 if control.isEnabled {
                     Button(control.kind == .start ? "Start Engine" : control.title) { control.run() }
                 }

@@ -11,6 +11,7 @@ import VeloxCore
 /// its own measurement, so the hidden tab costs nothing either.
 struct MenuBarContentView: View {
     @Environment(EngineController.self) private var engine
+    @Environment(MachineController.self) private var machines
     @AppStorage(MenuBarTab.storageKey) private var tab: MenuBarTab = .containers
 
     var body: some View {
@@ -70,7 +71,9 @@ struct MenuBarContentView: View {
                 }
             } else {
                 Divider()
-                MenuBarNote(engine.state == .napping ? "Engine idle" : "Engine not running")
+                MenuBarNote(engine.state == .napping ? "Engine idle"
+                            : machines.engineRunsElsewhere ? "Run by velox start"
+                            : "Engine not running")
             }
             Divider()
             footer
@@ -106,12 +109,17 @@ struct MenuBarContentView: View {
 
     private var header: some View {
         HStack(spacing: 8) {
-            Label { Text(statusText).font(.callout.weight(.medium)) }
-                icon: { statusIcon }
+            let status = MachineStatus.engine(engine, machines)
+            Label { Text(statusText(status)).font(.callout.weight(.medium)) }
+                icon: { statusIcon(status) }
                 .labelStyle(.titleAndIcon)
+                .help(status.help ?? "")
             Spacer()
             engineControl
         }
+        // Keeps the VM process list current while the panel is open (nothing sampled), so a
+        // `velox start` engine reads Running with a blocked Stop, not a Start that would fail.
+        .retaining(machines.sampler.retainer(.presence))
     }
 
     /// Start / Stop / Resume through the shared `EngineControl` rule, plus the menu's own
@@ -123,8 +131,11 @@ struct MenuBarContentView: View {
             ProgressView().controlSize(.small)
         } else if engine.needsOnboarding {
             Button("Finish Setup…") { AppPresence.openDashboard() }.controlSize(.small)
-        } else if let control = EngineControl(engine) {
-            Button(control.title) { control.run() }.controlSize(.small)
+        } else if let control = EngineControl(engine, runsElsewhere: machines.engineRunsElsewhere) {
+            Button(control.title) { control.run() }
+                .controlSize(.small)
+                .disabled(control.blocker == .runsElsewhere)
+                .help(control.reason ?? "")
         } else {
             ProgressView().controlSize(.small)
         }
@@ -146,15 +157,18 @@ struct MenuBarContentView: View {
 
     /// Status line. While Resource Saver is reclaiming idle RAM, say so — it
     /// matches the moon badge on the menu-bar icon.
-    private var statusText: String {
+    /// Text and tint come from the one engine mapping (`MachineStatus.engine`, §10), so the
+    /// header agrees with the control beside it and with the VMs tab.
+    private func statusText(_ status: MachineStatus) -> String {
         if engine.state.isRunning && engine.isResourceSaving { return "Velox is idle" }
-        return "Velox is \(engine.state.label.lowercased())"
+        return "Velox is \(status.text.lowercased())"
     }
 
-    private var statusIcon: some View {
-        Image(systemName: engine.state.menuBarSymbol)
+    private func statusIcon(_ status: MachineStatus) -> some View {
+        let state: EngineState = machines.engineRunsElsewhere ? .running : engine.state
+        return Image(systemName: state.menuBarSymbol)
             .font(.system(size: 13))
-            .foregroundStyle(engine.state.tint)
+            .foregroundStyle(status.tint)
     }
 }
 

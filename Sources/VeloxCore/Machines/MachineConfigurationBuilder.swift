@@ -24,11 +24,18 @@ import Foundation
 /// manager.start(configuration: config) { … }
 /// ```
 public enum MachineConfigurationBuilder {
-    /// What the configuration is for. The two differ in exactly one way: **USB mass storage**.
+    /// What the configuration is for. `boot` and `restore` differ in exactly one way, **USB
+    /// mass storage**; `install` differs from `boot` only in its **NIC attachment**.
     public enum Purpose: Sendable, Equatable {
-        /// A cold boot (or the macOS installer). A Linux install ISO marked `attached` is put on
-        /// the XHCI controller (S10: only there can it be ejected at runtime).
+        /// A cold boot. A Linux install ISO marked `attached` is put on the XHCI controller
+        /// (S10: only there can it be ejected at runtime).
         case boot
+        /// The macOS installer (`MacInstaller.install`): `boot`'s devices, but the NIC is
+        /// always NAT (same MAC) whatever `spec.network.mode` says. The installer needs no
+        /// particular network, and a `.vmnet` NIC has no attachment outside a booting session
+        /// (`MachineNetworkHost`) while a bridged one fails on an unplugged interface — either
+        /// would make a VM uninstallable. The spec itself is never changed.
+        case install
         /// Building the VM a saved state is restored into. **No USB mass storage at all**, the
         /// boot ISO included (a save keeps no USB media, and a restore config carrying one fails
         /// with VZErrorDomain 12). Contract for the session: eject every USB medium
@@ -70,7 +77,7 @@ public enum MachineConfigurationBuilder {
     /// `.configurationInvalid` when VZ itself rejects the result.
     ///
     /// - Parameter networkAttachment: a `.vmnet` NIC's attachment from `MachineNetworkHost`;
-    ///   ignored for NAT and bridged; required for `.vmnet`.
+    ///   ignored for NAT, bridged and `.install`; required to boot or restore `.vmnet`.
     public static func build(spec: MachineSpec, bundle: MachineBundle, purpose: Purpose = .boot,
                              networkAttachment: VZNetworkDeviceAttachment? = nil) throws
         -> VZVirtualMachineConfiguration {
@@ -138,13 +145,13 @@ public enum MachineConfigurationBuilder {
         // USB: one XHCI controller on every VM, so media can be hot-plugged (and the boot ISO
         // ejected) at runtime. Its boot-time devices depend on `purpose` — see `Purpose`.
         let xhci = VZXHCIControllerConfiguration()
-        if purpose == .boot, let iso = try bootISO(spec) {
+        if purpose != .restore, let iso = try bootISO(spec) {
             let attachment = try VMConfiguration.readOnlyImageAttachment(url: iso)
             xhci.usbDevices = [VZUSBMassStorageDeviceConfiguration(attachment: attachment)]
         }
         config.usbControllers = [xhci]
 
-        config.networkDevices = [try networkDevice(spec, attachment: networkAttachment)]
+        config.networkDevices = [try networkDevice(spec, purpose: purpose, attachment: networkAttachment)]
         config.entropyDevices = [VZVirtioEntropyDeviceConfiguration()]
         config.memoryBalloonDevices = [VZVirtioTraditionalMemoryBalloonDeviceConfiguration()]
 
@@ -292,7 +299,7 @@ public enum MachineConfigurationBuilder {
         return media.url
     }
 
-    private static func networkDevice(_ spec: MachineSpec,
+    private static func networkDevice(_ spec: MachineSpec, purpose: Purpose,
                                       attachment injected: VZNetworkDeviceAttachment?) throws
         -> VZVirtioNetworkDeviceConfiguration {
         // Persisted at creation, never minted here (S2: a fresh MAC breaks restore).
@@ -301,6 +308,11 @@ public enum MachineConfigurationBuilder {
         }
         let nic = VZVirtioNetworkDeviceConfiguration()
         nic.macAddress = mac
+        // The installer always gets NAT (see `Purpose.install`).
+        if purpose == .install {
+            nic.attachment = VZNATNetworkDeviceAttachment()
+            return nic
+        }
         switch spec.network.mode {
         case .nat:
             nic.attachment = VZNATNetworkDeviceAttachment()

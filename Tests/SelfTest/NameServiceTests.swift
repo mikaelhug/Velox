@@ -224,6 +224,64 @@ func tempNamesLock() -> URL {
         return cond()
     }
 
+    section("NameService: DNS over TCP answers (split length, pipelined)")
+    let tcpReg = NameRegistry()
+    tcpReg.update(["web": inet_addr("172.18.0.5")], source: .engine)
+    let tcpSvc = NameService(port: 0, registry: tcpReg, lockPath: tempNamesLock())
+    if tcpSvc.start() {
+        let c = socket(AF_INET, SOCK_STREAM, 0)
+        var addr = sockaddr_in()
+        addr.sin_family = sa_family_t(AF_INET)
+        addr.sin_port = tcpSvc.boundPort.bigEndian
+        addr.sin_addr.s_addr = inet_addr("127.0.0.1")
+        let connected = withUnsafePointer(to: &addr) {
+            $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                connect(c, $0, socklen_t(MemoryLayout<sockaddr_in>.size)) == 0
+            }
+        }
+        check(connected, "connects to the TCP listener")
+        var tv = timeval(tv_sec: 2, tv_usec: 0)
+        setsockopt(c, SOL_SOCKET, SO_RCVTIMEO, &tv, socklen_t(MemoryLayout<timeval>.size))
+        var nosig: Int32 = 1
+        setsockopt(c, SOL_SOCKET, SO_NOSIGPIPE, &nosig, socklen_t(MemoryLayout<Int32>.size))
+        func query(_ name: String) -> [UInt8] { NameDNSResponder.query(name: name, id: 0xABCD) }
+        func rcode(_ r: [UInt8]) -> Int { r.count >= 4 ? Int(r[3] & 0x0F) : -1 }
+        func count(_ r: [UInt8], _ at: Int) -> Int { r.count >= 12 ? (Int(r[at]) << 8) | Int(r[at + 1]) : -1 }
+        func framed(_ q: [UInt8]) -> [UInt8] { [UInt8(q.count >> 8), UInt8(q.count & 0xff)] + q }
+        func send(_ b: [UInt8]) -> Bool { b.withUnsafeBytes { write(c, $0.baseAddress, b.count) } == b.count }
+        func readExactly(_ n: Int) -> [UInt8]? {
+            var buf = [UInt8](repeating: 0, count: n), got = 0
+            while got < n {
+                let r = buf.withUnsafeMutableBytes { read(c, $0.baseAddress!.advanced(by: got), n - got) }
+                if r > 0 { got += r } else if r < 0 && errno == EINTR { continue } else { return nil }
+            }
+            return buf
+        }
+        func reply() -> [UInt8]? {
+            guard let len = readExactly(2) else { return nil }
+            return readExactly(Int(len[0]) << 8 | Int(len[1]))
+        }
+        let q1 = query("web.velox.local")
+        let f1 = framed(q1)
+        // The length prefix alone, then the message later: the first server read() finds
+        // nothing to read — which on an inherited-O_NONBLOCK socket was EAGAIN and a close.
+        check(connected && send(Array(f1.prefix(2))), "sends the length prefix")
+        usleep(50_000)
+        check(send(Array(f1.dropFirst(2))), "sends the query after a pause")
+        let r1 = reply()
+        check(r1 != nil && rcode(r1!) == 0 && count(r1!, 6) == 1, "answers a query split across segments")
+        // Two queries in one write (RFC 7766 pipelining): both answered, in order.
+        let q2 = query("ghost.velox.local")
+        check(send(framed(q2) + framed(q1)), "sends two pipelined queries")
+        let r2 = reply(), r3 = reply()
+        check(r2 != nil && rcode(r2!) == 3, "first pipelined query answered (NXDOMAIN)")
+        check(r3 != nil && rcode(r3!) == 0 && count(r3!, 6) == 1, "second pipelined query answered")
+        close(c)
+        tcpSvc.stop()
+    } else {
+        check(false, "bind an ephemeral port for TCP")
+    }
+
     section("NameService: stop closes both sockets before returning")
     let first = NameService(port: 0, registry: NameRegistry(), lockPath: tempNamesLock())
     if first.start() {

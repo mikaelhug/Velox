@@ -65,6 +65,29 @@ import VeloxCore
     busy?.release()
     lock = nil
 
+    // holdInUse: reference-counted in-process, so two installs of one build both stay
+    // protected until the last ends; eviction's tryLock fails while any holder remains.
+    let first = Downloader.holdInUse(dest)
+    let second = Downloader.holdInUse(dest)
+    check(first != nil && second != nil, "in-use: two holders in one process share the lock")
+    equal(Downloader.inUseCount(dest), 2, "in-use: counted")
+    check(Downloader.tryLock(for: dest) == nil, "in-use: eviction can't lock while held")
+    first?.release()
+    first?.release()
+    equal(Downloader.inUseCount(dest), 1, "in-use: release is idempotent")
+    check(Downloader.tryLock(for: dest) == nil, "in-use: still protected by the second holder")
+    second?.release()
+    equal(Downloader.inUseCount(dest), 0, "in-use: last release drops the entry")
+    let evict = Downloader.tryLock(for: dest)
+    check(evict != nil, "in-use: lock free after the last holder")
+    check(Downloader.holdInUse(dest) == nil, "in-use: nil while held outside the table")
+    evict?.release()
+    do {
+        let scoped = Downloader.holdInUse(dest)
+        check(scoped != nil, "in-use: taken again")
+    }
+    equal(Downloader.inUseCount(dest), 0, "in-use: a dropped hold releases on deinit")
+
     var spec = builderSpec(.linux)
     spec.disks = [.init(sizeBytes: 8 << 30), .init(sizeBytes: 2 << 30)]
     equal(spec.totalDiskBytes, 10 << 30, "totalDiskBytes sums the disks")
@@ -284,6 +307,18 @@ private func diskAttachments(_ config: VZVirtualMachineConfiguration)
     let bridgedMsg = message { _ = try MachineConfigurationBuilder.assemble(spec: bridged, bundle: bundle, purpose: .boot) }
     equal(bridgedMsg, Entitlements.has(.vmNetworking) ? "en-velox-none not available." : Entitlements.unsignedReason,
           "bridged: BridgedNetworking's gate + message, not a second lookup")
+    // The installer always gets NAT (same MAC): a vmnet or unplugged-bridge VM stays installable.
+    for (what, s) in [("vmnet", vmnet), ("bridged", bridged)] {
+        do {
+            let config = try MachineConfigurationBuilder.assemble(spec: s, bundle: bundle, purpose: .install)
+            let nic = config.networkDevices.first
+            check(nic?.attachment is VZNATNetworkDeviceAttachment, "install config: \(what) spec ⇒ NAT NIC")
+            equal(nic?.macAddress.string, s.network.macAddress, "…with the spec's MAC")
+        } catch {
+            check(false, "install config assembles for a \(what) spec: \(error)")
+        }
+    }
+    equal(vmnet.network.mode, .vmnet, "…and the spec's network is unchanged")
     var goneISO = spec
     goneISO.installMedia = .init(path: root.appendingPathComponent("gone.iso").path, kind: .iso)
     equal(message { _ = try MachineConfigurationBuilder.assemble(spec: goneISO, bundle: bundle, purpose: .boot) },
@@ -483,6 +518,31 @@ private func blockingHardwareModel() -> MacInstaller.RestoreImage? {
     equal(message { _ = try MacInstaller.prepare(bundle: macBundle, image: unsupported, holding: macLock) },
           "Needs a newer macOS on this Mac.", "guest newer than host ⇒ short error")
     equal(try? macBundle.loadSpec(), before, "a refused prepare leaves config.json as it was")
+
+    // checkRequirements: the pure pre-download guard (prepare re-runs it on the disk spec).
+    equal(message { try MacInstaller.checkRequirements(spec: linux, image: unsupported) },
+          "Not a macOS VM.", "requirements: Linux spec refused")
+    equal(message { try MacInstaller.checkRequirements(spec: mac, image: unsupported) },
+          "Needs a newer macOS on this Mac.", "requirements: unsupported image refused")
+    if let real = blockingHardwareModel() {
+        func image(cpus: Int, memory: UInt64) -> MacInstaller.RestoreImage {
+            .init(url: real.url, buildVersion: real.buildVersion, majorVersion: real.majorVersion,
+                  minorVersion: real.minorVersion, patchVersion: real.patchVersion,
+                  hardwareModel: real.hardwareModel, minimumCPUCount: cpus, minimumMemoryBytes: memory)
+        }
+        equal(message { try MacInstaller.checkRequirements(spec: mac, image: image(cpus: mac.cpuCount,
+                                                                                    memory: mac.memoryBytes)) },
+              nil, "requirements: exactly the minimum passes")
+        equal(message { try MacInstaller.checkRequirements(spec: mac, image: image(cpus: mac.cpuCount + 1,
+                                                                                    memory: 0)) },
+              "Needs at least \(mac.cpuCount + 1) CPUs.", "requirements: CPU minimum")
+        equal(message { try MacInstaller.checkRequirements(spec: mac, image: image(cpus: 1,
+                                                                                    memory: mac.memoryBytes + (1 << 30))) },
+              "Needs at least \((mac.memoryBytes + (1 << 30) + (1 << 30) - 1) >> 30) GB memory.",
+              "requirements: memory minimum")
+    } else {
+        print("  SKIP requirements CPU/RAM: no cached IPSW (set VELOX_SELFTEST_NETWORK=1)")
+    }
 
     equal(MacInstaller.cacheURL(for: unsupported).lastPathComponent, "26B131.ipsw", "cache: <build>.ipsw")
     check(MacInstaller.cacheURL(for: unsupported).path.hasPrefix(Paths.ipswCache.path), "…under ~/.velox/cache/ipsw")

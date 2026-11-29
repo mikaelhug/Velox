@@ -269,6 +269,21 @@ public struct MachineSpec: Codable, Sendable, Equatable, Identifiable {
             // hardware of an existing VM (new DHCP lease, broken restore). `validate()` flags it.
             macAddress = try c.decodeIfPresent(String.self, forKey: .macAddress) ?? ""
         }
+
+        /// The NIC after the Settings Connection picker chooses `mode`. Only the chosen mode's
+        /// field changes; every inactive field goes back to `baseline`'s (nil without one), so
+        /// switching away and back (NAT → network → NAT) yields exactly the baseline again.
+        /// `networkID` is the vmnet choice; `defaultBridge` fills a bridged NIC with no interface.
+        public func choosing(_ mode: Mode, networkID: String? = nil, defaultBridge: String? = nil,
+                             baseline: NetworkSpec?) -> NetworkSpec {
+            var next = self
+            next.mode = mode
+            next.networkID = mode == .vmnet ? networkID : baseline?.networkID
+            next.bridgeInterface = mode == .bridged
+                ? bridgeInterface ?? baseline?.bridgeInterface ?? defaultBridge
+                : baseline?.bridgeInterface
+            return next
+        }
     }
 
     public struct ShareSpec: Codable, Sendable, Equatable {
@@ -534,7 +549,12 @@ public struct MachineSpec: Codable, Sendable, Equatable, Identifiable {
             memoryBytes: memoryBytes, width: display.widthPixels, height: display.heightPixels,
             ppi: display.pixelsPerInch, hdr: display.hdr, disks: disks,
             media: installMedia.flatMap { $0.kind == .iso && $0.attached ? $0.path : nil },
-            mode: network.mode, networkID: network.networkID, bridge: network.bridgeInterface,
+            // Only the active mode's field is hardware: a stale inactive one (left by switching
+            // the NIC away and back) must not read as a change. Nil is omitted from the JSON, so
+            // the fingerprints of existing VMs are unchanged.
+            mode: network.mode,
+            networkID: network.mode == .vmnet ? network.networkID : nil,
+            bridge: network.mode == .bridged ? network.bridgeInterface : nil,
             mac: network.macAddress.lowercased(), shares: shares,
             audioOutput: audioOutput, audioInput: audioInput, clipboard: clipboard,
             rosetta: rosetta, nested: nestedVirtualization, secureBoot: secureBoot,

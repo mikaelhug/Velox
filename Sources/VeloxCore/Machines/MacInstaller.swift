@@ -7,9 +7,10 @@ import Foundation
 /// The flow the New VM sheet drives (S7 measured ~6 min from a cached IPSW):
 /// ```swift
 /// let image = try await MacInstaller.fetchLatestSupported()         // catalog lookup only
+/// try MacInstaller.checkRequirements(spec: spec, image: image)      // before any download
 /// let ipsw = try await MacInstaller.cachedRestoreImage(image) { p in … }  // resumable download
 /// let spec = try MacInstaller.prepare(bundle: bundle, image: image, holding: runLock)
-/// try await MacInstaller.install(spec: spec, bundle: bundle, restoreImageAt: ipsw,
+/// try await MacInstaller.install(spec: spec, bundle: bundle, restoreImage: ipsw,
 ///                                manager: manager) { fraction in … }
 /// // first boot, optionally skipping Setup Assistant:
 /// let options = try MacInstaller.startOptions(provisioning: account)
@@ -75,14 +76,30 @@ public enum MacInstaller {
     // MARK: - Restore images
 
     /// The newest macOS this Mac supports, from Apple's catalog (a lookup — downloads nothing).
+    /// Cancelling the task returns at once with `CancellationError`: VZ's lookup can't be
+    /// cancelled and may take long to answer (offline, a slow network), and its late answer is
+    /// ignored — the continuation is resumed exactly once, by whichever comes first.
     public static func fetchLatestSupported() async throws -> RestoreImage {
+        let slot = Locked<CheckedContinuation<RestoreImage, Error>?>(nil)
+        let take: @Sendable () -> CheckedContinuation<RestoreImage, Error>? = {
+            slot.withLock { c in defer { c = nil }; return c }
+        }
         do {
-            return try await withCheckedThrowingContinuation {
-                (c: CheckedContinuation<RestoreImage, Error>) in
-                VZMacOSRestoreImage.fetchLatestSupported { result in
-                    c.resume(with: result.map(RestoreImage.init))
+            return try await withTaskCancellationHandler {
+                try await withCheckedThrowingContinuation {
+                    (c: CheckedContinuation<RestoreImage, Error>) in
+                    slot.value = c
+                    // A cancel before the line above found no continuation to resume.
+                    if Task.isCancelled { take()?.resume(throwing: CancellationError()); return }
+                    VZMacOSRestoreImage.fetchLatestSupported { result in
+                        take()?.resume(with: result.map(RestoreImage.init))
+                    }
                 }
+            } onCancel: {
+                take()?.resume(throwing: CancellationError())
             }
+        } catch is CancellationError {
+            throw CancellationError()
         } catch {
             throw VeloxError.machine("Can't reach Apple's catalog: \(error.localizedDescription)")
         }
@@ -124,10 +141,14 @@ public enum MacInstaller {
     /// `progress` gets bytes written and the total (when known), or `waitingNote` while another
     /// flow downloads the same build — this one waits and takes its file. The result is re-read with
     /// `load(ipsw:)` so a corrupt download fails here, not 5 minutes into the installer.
+    ///
+    /// The returned hold keeps a cached image's download lock from its verification on, so a
+    /// Clear or eviction can't delete it before `install` reads it: pass it to `install`, which
+    /// releases it when the install ends (or `release()` it if the install never runs).
     public static func cachedRestoreImage(_ image: RestoreImage,
                                           progress: @escaping @Sendable (Downloader.DownloadProgress) -> Void)
-        async throws -> URL {
-        if image.url.isFileURL { return image.url }
+        async throws -> RestoreImageHold {
+        if image.url.isFileURL { return RestoreImageHold(url: image.url, hold: nil) }
         let dest = cacheURL(for: image)
         prepareCacheDirectory(Paths.ipswCache)
         while !FileManager.default.fileExists(atPath: dest.path) {
@@ -142,22 +163,54 @@ public enum MacInstaller {
                 try await Downloader.waitUntilUnlocked(dest)
             }
         }
-        // Mark `dest` in use while it is verified and the rest evicted (nil: another flow
-        // already holds it, which protects it just as well).
-        let inUse = Downloader.tryLock(for: dest)
-        defer { inUse?.release() }
-        let loaded: RestoreImage
-        do { loaded = try await load(ipsw: dest) } catch {
-            try? FileManager.default.removeItem(at: dest)
-            throw VeloxError.machine("Download damaged. Try again.")
-        }
-        guard loaded.buildVersion == image.buildVersion else {
-            try? FileManager.default.removeItem(at: dest)
-            throw VeloxError.machine("Download damaged. Try again.")
+        // Mark `dest` in use from its verification through the install. Shared with any other
+        // install of this build in the process (`holdInUse` is reference-counted), so whichever
+        // ends first can't leave the other unprotected. Nil only while something outside this
+        // process holds the lock, which protects the file while it does.
+        let hold = RestoreImageHold(url: dest, hold: Downloader.holdInUse(dest))
+        do {
+            let loaded: RestoreImage
+            do { loaded = try await load(ipsw: dest) } catch {
+                try? FileManager.default.removeItem(at: dest)
+                throw VeloxError.machine("Download damaged. Try again.")
+            }
+            guard loaded.buildVersion == image.buildVersion else {
+                try? FileManager.default.removeItem(at: dest)
+                throw VeloxError.machine("Download damaged. Try again.")
+            }
+        } catch {
+            hold.release()
+            throw error
         }
         // One restore image is worth keeping (~15 GB each): the one just verified.
         evictCache(in: Paths.ipswCache, keeping: dest)
-        return dest
+        return hold
+    }
+
+    /// A local restore image and, for a cached one, its share of the in-use lock
+    /// (`Downloader.holdInUse`): held from `cachedRestoreImage`'s verification until `install`
+    /// returns, so no Clear or eviction can unlink it in between. `release()` is idempotent
+    /// and also runs on deinit (the share's own deinit).
+    public final class RestoreImageHold: Sendable {
+        public let url: URL
+        private let hold: Downloader.InUseHold?
+
+        package init(url: URL, hold: Downloader.InUseHold?) {
+            self.url = url
+            self.hold = hold
+        }
+
+        /// Wrap a `Downloader.tryLock` already taken for `url`: it becomes the first share of
+        /// the in-use table's lock (`Downloader.adoptInUse`), so later holders share it.
+        package convenience init(url: URL, lock: InstanceLock?) {
+            self.init(url: url, hold: lock.map { Downloader.adoptInUse($0, for: url) })
+        }
+
+        /// Whether this hold still protects the image (false: a user's own file, released, or
+        /// the lock was held outside this process at verification).
+        package var holdsLock: Bool { hold?.isHeld ?? false }
+
+        public func release() { hold?.release() }
     }
 
     // MARK: - IPSW cache
@@ -235,7 +288,7 @@ public enum MacInstaller {
     /// the "never booted" guard checks what is on disk, not a caller's possibly stale copy.
     ///
     /// Refuses a VM that has booted (its identity is final, S2), an image this Mac can't run,
-    /// and CPU/RAM below the image's minimum.
+    /// and CPU/RAM below the image's minimum (`checkRequirements`, re-run on the spec on disk).
     ///
     /// Safe to re-run: it is the retry after a failed or cancelled install (the aux store is
     /// recreated with `.allowOverwrite`, an existing machine identifier is kept).
@@ -248,19 +301,10 @@ public enum MacInstaller {
                                holding runLock: InstanceLock) throws -> MachineSpec {
         _ = runLock
         return try bundle.updateSpec { spec in
-            guard spec.guest == .macOS else { throw VeloxError.machine("Not a macOS VM.") }
             guard spec.firstBootedAt == nil else { throw VeloxError.machine("Already installed.") }
-            guard let modelData = image.hardwareModel,
-                  let model = VZMacHardwareModel(dataRepresentation: modelData), model.isSupported else {
-                throw VeloxError.machine("Needs a newer macOS on this Mac.")
-            }
-            if spec.cpuCount < image.minimumCPUCount {
-                throw VeloxError.machine("Needs at least \(image.minimumCPUCount) CPUs.")
-            }
-            if spec.memoryBytes < image.minimumMemoryBytes {
-                let gb = (image.minimumMemoryBytes + (1 << 30) - 1) >> 30
-                throw VeloxError.machine("Needs at least \(gb) GB memory.")
-            }
+            // The final guard, against the spec on disk (the CPU/RAM may have been edited
+            // since the caller's early check).
+            let model = try checkRequirements(spec: spec, image: image)
             do {
                 // Overwrite allowed: the VM never booted, so any old aux file is from a failed
                 // install of this same bundle.
@@ -279,6 +323,28 @@ public enum MacInstaller {
         }
     }
 
+    /// Whether `spec` can install `image`, with no side effects: a macOS guest, an image this
+    /// Mac can run, and CPU/RAM at or above its minimum. Returns the hardware model to install.
+    /// Cheap (no download, no disk): check it as soon as the image is known, before fetching
+    /// a ~15 GB IPSW only to refuse it; `prepare` re-checks against the spec on disk.
+    @discardableResult
+    public static func checkRequirements(spec: MachineSpec, image: RestoreImage) throws
+        -> VZMacHardwareModel {
+        guard spec.guest == .macOS else { throw VeloxError.machine("Not a macOS VM.") }
+        guard let modelData = image.hardwareModel,
+              let model = VZMacHardwareModel(dataRepresentation: modelData), model.isSupported else {
+            throw VeloxError.machine("Needs a newer macOS on this Mac.")
+        }
+        if spec.cpuCount < image.minimumCPUCount {
+            throw VeloxError.machine("Needs at least \(image.minimumCPUCount) CPUs.")
+        }
+        if spec.memoryBytes < image.minimumMemoryBytes {
+            let gb = (image.minimumMemoryBytes + (1 << 30) - 1) >> 30
+            throw VeloxError.machine("Needs at least \(gb) GB memory.")
+        }
+        return model
+    }
+
     // MARK: - Install
 
     /// Install the IPSW into the bundle through `manager` (its VM queue — S7: the installer
@@ -291,23 +357,23 @@ public enum MacInstaller {
     /// relaunch); the spec as written is returned. The caller boots it (with
     /// `startOptions(provisioning:)` to skip Setup Assistant).
     @discardableResult
-    public static func install(spec: MachineSpec, bundle: MachineBundle, restoreImageAt ipsw: URL,
+    public static func install(spec: MachineSpec, bundle: MachineBundle,
+                               restoreImage hold: RestoreImageHold,
                                manager: VMManager,
                                progress: @escaping @Sendable (Double) -> Void) async throws
         -> MachineSpec {
+        // The hold (taken at verification) protects a cached IPSW for the whole install and
+        // goes when it ends, success or not.
+        defer { hold.release() }
+        let ipsw = hold.url
         // A cancel that already landed must not start the install: `cancelInstall` only
         // reaches an installer that exists, and there is none yet.
         try Task.checkCancellation()
-        // A cached IPSW is in use for the whole install: hold its download lock so a cache
-        // eviction or Clear (both lock-aware) can't delete it mid-install. Nil: another flow
-        // holds it, which protects it too.
-        let inUse = ipsw.deletingLastPathComponent().standardizedFileURL.path
-            == Paths.ipswCache.standardizedFileURL.path ? Downloader.tryLock(for: ipsw) : nil
-        defer { inUse?.release() }
         // Built here and handed off once, never touched again on this side; VMManager forms
-        // every queue-side closure itself (S7).
+        // every queue-side closure itself (S7). `.install`: a NAT NIC whatever the spec's
+        // network, so a vmnet or unplugged-bridge VM can still be installed.
         nonisolated(unsafe) let handoff = try MachineConfigurationBuilder.build(
-            spec: spec, bundle: bundle, purpose: .boot)
+            spec: spec, bundle: bundle, purpose: .install)
         do {
             try await withTaskCancellationHandler {
                 try await withCheckedThrowingContinuation { (c: CheckedContinuation<Void, Error>) in

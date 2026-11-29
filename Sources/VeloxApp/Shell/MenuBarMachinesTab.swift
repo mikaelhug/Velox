@@ -23,16 +23,16 @@ enum MenuBarTab: String, CaseIterable {
 ///
 /// Costs nothing while the panel is closed: the list loads on first show (`loadIfNeeded`, the
 /// controller's `init` reads nothing) and the stats sampler is retained only while this tab is
-/// on screen with a VM running — its visible-only measurement (§8).
+/// on screen — its visible-only measurement (§8). Unconditionally: whether a VM runs is what
+/// the sampler finds out (a `velox start` engine is known only from its process), and it ticks
+/// only once it has something of Velox's to measure.
 struct MenuBarMachinesTab: View {
     @Environment(MachineController.self) private var machines
-    @Environment(EngineController.self) private var engine
 
     var body: some View {
         content
             .task { await machines.loadIfNeeded() }
-            .retaining(machines.sampler.retainer(.veloxMachines),
-                       while: machines.runningCount > 0 || engine.state.isRunning)
+            .retaining(machines.sampler.retainer(.velox))
     }
 
     @ViewBuilder
@@ -132,7 +132,7 @@ private struct EngineQuickRow: View {
         }
     }
 
-    private func openLogs() { SidebarSelectionRequest.open(.engineLogs) }
+    private func openLogs() { SidebarSelectionRequest.openEngineLogs() }
 }
 
 /// One Velox VM in the panel, sized like `ContainerQuickRow`.

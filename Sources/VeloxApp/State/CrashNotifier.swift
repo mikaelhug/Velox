@@ -45,3 +45,30 @@ final class CrashNotifier {
             .requestAuthorization(options: [.alert, .sound]) { _, _ in }
     }
 }
+
+/// The app's one `UNUserNotificationCenterDelegate` (§10): every Velox notification — a crash
+/// alert, the background-mode notice — goes through it. Without a delegate macOS drops a
+/// notification posted while Velox is frontmost (no banner, nothing in the list), and the
+/// background notice is posted from the ⌘Q that is still in front.
+///
+/// The center holds its delegate weakly, so `install()` keeps the instance for the process.
+/// Installed in `applicationDidFinishLaunching`, before anything can post or be tapped.
+/// Nonisolated: the center calls it on its own queue.
+final class NotificationPresenter: NSObject, UNUserNotificationCenterDelegate, Sendable {
+    @MainActor private static var shared: NotificationPresenter?
+
+    /// Idempotent. The bare dev binary has no bundle and no notification center: skipped.
+    @MainActor
+    static func install() {
+        guard shared == nil, Bundle.main.bundleIdentifier != nil else { return }
+        let presenter = NotificationPresenter()
+        shared = presenter
+        UNUserNotificationCenter.current().delegate = presenter
+    }
+
+    func userNotificationCenter(
+        _ center: UNUserNotificationCenter, willPresent notification: UNNotification
+    ) async -> UNNotificationPresentationOptions {
+        [.banner, .list, .sound]
+    }
+}

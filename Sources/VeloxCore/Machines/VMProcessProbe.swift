@@ -184,6 +184,50 @@ public struct VMProcessUsage: Equatable, Sendable {
     }
 }
 
+/// When a just-launched VZ process can be classified. VZ spawns the XPC service — and
+/// `NSWorkspace.runningApplications` reports it — before it hands the service the VM's disk
+/// fds, so a scan at that event sees no owner. A young same-user `.unknown` process is therefore
+/// *pending*, not "Other": its row is held back and it is re-scanned on a short backoff. One
+/// still unknown once it is `window` old really is someone else's and is shown as such.
+///
+/// A correction delay with no event source (there is no push for "a process opened a file"),
+/// not a status poll (§8): it runs only while something is pending and ends with the window.
+public enum VMClassificationSettle {
+    /// How long a same-user `.unknown` process may stay unclassified before it is shown.
+    public static let window: TimeInterval = 30
+    /// Ages (seconds since the process started) at which it is re-scanned: a 0.25 s backoff
+    /// doubling to 8 s, then every 8 s, then once just past `window` to age it out.
+    public static let checkpoints: [TimeInterval] = {
+        var out: [TimeInterval] = []
+        var at: TimeInterval = 0, step: TimeInterval = 0.25
+        while at + step < window {
+            at += step
+            out.append(at)
+            step = min(step * 2, 8)
+        }
+        return out + [window + 0.1]
+    }()
+
+    /// Still waiting for VZ to hand it its disks: ours, unclassified, and young.
+    public static func isPending(_ process: VMProcess, now: Date) -> Bool {
+        guard !process.isOtherUser, process.owner == .unknown else { return false }
+        return now.timeIntervalSince(process.startedAt) < window
+    }
+
+    /// Seconds until the next re-scan any of `processes` needs, or nil when none is pending.
+    /// Stateless — derived from each process's age, so a new arrival gets the fast start of the
+    /// backoff even while an older one is on its slow tail.
+    public static func nextDelay(_ processes: [VMProcess], now: Date) -> TimeInterval? {
+        var best: TimeInterval?
+        for p in processes where isPending(p, now: now) {
+            let age = max(0, now.timeIntervalSince(p.startedAt))
+            guard let next = checkpoints.first(where: { $0 > age }) else { continue }
+            best = min(best ?? .infinity, next - age)
+        }
+        return best.map { max($0, 0.05) }
+    }
+}
+
 public enum VMProcessProbe {
     /// Path suffix of the VZ VM XPC service — survives a framework or cryptex relocation.
     /// The authoritative check: `p_comm` is truncated to 16 chars, so it only prefilters.

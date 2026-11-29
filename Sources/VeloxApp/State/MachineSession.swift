@@ -45,7 +45,11 @@ final class MachineSession: Identifiable {
 
     /// A checkpoint operation the window names while it runs.
     enum Activity: Equatable {
+        /// Taking it: for a running VM, the pause/save that holds the guest.
         case checkpointing
+        /// A live checkpoint's commit (flushes, publish, thumbnail) after the guest resumed:
+        /// non-blocking — the guest runs and takes input; `snapshotBusy` still holds the rest.
+        case committing
         case reverting
     }
 
@@ -82,7 +86,11 @@ final class MachineSession: Identifiable {
     /// Restart asked: start again once this run ends (`vmEnded`).
     private(set) var restartPending = false
     /// A checkpoint or revert of this VM is running (`snapshotBusy` is set too).
-    var activity: Activity?
+    var activity: Activity? {
+        // A revert replaces whatever this run was: a Restart still pending is dropped with it
+        // (its own boot, if any, is the revert's).
+        didSet { if activity == .reverting { restartPending = false } }
+    }
     var installPhase: InstallPhase?
     /// Bytes downloaded while `installPhase` is `.downloading` ("3.1 GB of 15.2 GB").
     var downloadDetail: String?
@@ -106,9 +114,17 @@ final class MachineSession: Identifiable {
     var liveCheckpointCount: Int { checkpoints.lazy.filter { $0.kind == .live }.count }
     /// A checkpoint, revert, rename or delete is running. One at a time: each checks and
     /// sets it.
-    var snapshotBusy = false
+    var snapshotBusy = false {
+        // A Restart whose guest powered off while this was held waited for it (`vmEnded`):
+        // its Start follows now.
+        didSet { if oldValue, !snapshotBusy { startPendingRestart() } }
+    }
     private(set) var volumeCanClone = true
     private(set) var bundleExists = true
+    /// The list row for this id can't be used as this VM — its bundle describes another VM
+    /// (`.mismatched`) or its settings can't be read (`.unreadable`) — named for the user.
+    /// Set by `MachineController.adopt`; nothing may boot or write the bundle meanwhile.
+    private(set) var listingProblem: String?
 
     /// The VM's console (Linux), in the shared console ring buffer.
     let console = EngineLogStore()
@@ -220,6 +236,7 @@ final class MachineSession: Identifiable {
     var snapshotBusyLabel: String? {
         switch activity {
         case .checkpointing: return "Taking checkpoint…"
+        case .committing: return "Saving checkpoint…"
         case .reverting: return "Reverting…"
         case nil: return snapshotBusy ? "Updating checkpoints…" : nil
         }
@@ -228,6 +245,7 @@ final class MachineSession: Identifiable {
     /// `snapshotBusy` false: a revert's own boot, which runs inside the revert's hold.
     private func capabilities(snapshotBusy: Bool) -> MachineCapabilities {
         MachineCapabilities(state: state, bundleExists: bundleExists,
+                            listingProblem: listingProblem,
                             lockedElsewhere: lockedElsewhere && runLock == nil,
                             saveRestoreBlocker: isLive ? quitSuspendBlocker : nil,
                             checkpointCount: checkpointCount,
@@ -237,7 +255,8 @@ final class MachineSession: Identifiable {
                             restoringStarts: inStartSequence,
                             snapshotBusy: snapshotBusy ? snapshotBusyLabel : nil,
                             fileJob: MachineFileJobs.shared.busy[id]?.rawValue,
-                            fileJobsOpen: controller?.fileJobsOpen ?? true)
+                            fileJobsOpen: controller?.fileJobsOpen ?? true,
+                            shuttingDown: shutdownRequested || restartPending)
     }
 
     /// Something bootable is in the bundle (`MachineSpec.isInstalled`: persisted, so an install
@@ -264,6 +283,17 @@ final class MachineSession: Identifiable {
 
     func adoptMedia(_ held: [HeldMedia]) {
         media = held
+    }
+
+    /// The VM is still up but no run of this session drives it: a start or install failed and
+    /// its power-off didn't land (`failStart`, `runInstall` keep the run lock until `vmEnded`).
+    /// No boot to bind a screen to (`startedAt` nil) — only Force Stop helps.
+    var runUnresponsive: Bool {
+        switch state {
+        case .running, .paused, .starting, .stopping: break
+        default: return false
+        }
+        return startedAt == nil && !inStartSequence && !installing && activity == nil
     }
 
     // MARK: - Bundle facts
@@ -299,7 +329,9 @@ final class MachineSession: Identifiable {
     func refreshBundleFacts() -> Task<Void, Never> {
         factsToken &+= 1
         let token = factsToken, bundle = self.bundle, spec = self.spec
-        let probeLock = !isLive && runLock == nil
+        // Not while this session holds the bundle itself: an offline checkpoint holds
+        // `run.lock` with the VM off, and would read as another app's.
+        let probeLock = !isLive && runLock == nil && !snapshotBusy
         let task = Task { [weak self] in
             let facts = await Task.detached(priority: .userInitiated) {
                 MachineSession.readFacts(bundle, spec: spec, probeLock: probeLock)
@@ -322,9 +354,10 @@ final class MachineSession: Identifiable {
 
     private func adopt(_ facts: BundleFacts) {
         if bundleExists != facts.exists { bundleExists = facts.exists }
-        // A start or stop since the read decides these, not the read.
+        // A start or stop since the read decides these, not the read. Never while a checkpoint
+        // operation holds `run.lock` itself (an offline one): its own lock is not another app's.
         if !isLive {
-            if let locked = facts.runLocked, runLock == nil, lockedElsewhere != locked {
+            if let locked = facts.runLocked, runLock == nil, !snapshotBusy, lockedElsewhere != locked {
                 lockedElsewhere = locked
             }
             let resting: MachineRunState = facts.hasSavedState ? .suspended : .stopped
@@ -337,16 +370,31 @@ final class MachineSession: Identifiable {
     }
 
     /// The manifest row moved (relocate) or the spec was edited elsewhere. While live only the
-    /// fields that don't change the built hardware are adopted; the boot's hardware stays.
+    /// fields that don't change the built hardware are adopted; the boot's hardware stays. The
+    /// bundle's new path is adopted at once even then: VZ, `run.lock` and the console tail hold
+    /// file descriptors, not paths, so the moved files are still this run's — and every later
+    /// path (Suspend's state, the thumbnail, the facts read) must follow them.
     func update(bundle: MachineBundle, spec: MachineSpec) {
+        if listingProblem != nil { listingProblem = nil }
         if isLive {
             var live = self.spec
             live.adoptViewFields(from: spec)
             if live != self.spec { self.spec = live }
+            if bundle != self.bundle {
+                self.bundle = bundle
+                refreshBundleFacts()
+            }
             return
         }
         self.bundle = bundle
         self.spec = spec
+        refreshBundleFacts()
+    }
+
+    /// The row turned unusable (`listingProblem`). The bundle is re-read; the spec and the
+    /// bundle path stay this VM's, so nothing is written into another VM's bundle.
+    func markListingProblem(_ problem: String) {
+        if listingProblem != problem { listingProblem = problem }
         refreshBundleFacts()
     }
 
@@ -409,6 +457,12 @@ final class MachineSession: Identifiable {
         // link, resume-after-relaunch — reaches a boot only through here.
         // A revert's boot runs inside the revert's own snapshot hold.
         let gate = capabilities(snapshotBusy: snapshotBusy && revertTo == nil).start
+        // A session whose row is gone (a window kept it) is no longer the controller's: a VM
+        // it booted would be invisible to the running count, App Nap hold and quit.
+        if let controller, controller.existingSession(id) !== self {
+            error = "Not in the list."
+            return
+        }
         guard gate.isAllowed, !inStartSequence, MachineController.startsOpen else {
             // A revert has already replaced the disks (and may have stopped the VM): refusing
             // its boot silently would leave the user with no word why nothing started.
@@ -433,6 +487,7 @@ final class MachineSession: Identifiable {
 
         let bundle = self.bundle
         var checkpointState: URL?
+        var checkpointMedia: URL?
         var revertNotice: String?
         do {
             // Finish a revert a crash interrupted before anything reads the disks (it takes and
@@ -453,8 +508,11 @@ final class MachineSession: Identifiable {
                     MachineSession.adoptCheckpointThumbnail(bundle, id: revertTo.id)
                     return outcome
                 }.value
+                MachineThumbnailer.shared.didSave(id)   // the checkpoint's frame replaced the PNG
                 spec = outcome.spec
+                hasSavedState = false   // the revert replaced the suspended state with the checkpoint's
                 checkpointState = outcome.restoreStateURL
+                checkpointMedia = outcome.restoreMediaURL
                 if outcome.stateMismatch { revertNotice = "Checkpoint didn't match. Started fresh." }
                 if checkpointState == nil { state = .starting }
             }
@@ -462,6 +520,9 @@ final class MachineSession: Identifiable {
         } catch {
             inStartSequence = false
             await failStart(error)
+            // A revert may have replaced the hardware (or been journaled half-way): the list
+            // and inspector re-read it rather than keep the pre-revert spec.
+            if revertTo != nil { await controller?.reload() }
             return
         }
 
@@ -477,12 +538,15 @@ final class MachineSession: Identifiable {
             return
         }
         let proceed: @Sendable () -> Bool = { MachineController.startsOpen && link.generation == gen }
-        let result: Result<MachineSteps.BootOutcome, Error> = await Task.detached { [checkpointState, revertNotice] in
+        let machineID = id
+        let result: Result<MachineSteps.BootOutcome, Error> = await Task.detached { [checkpointState, checkpointMedia, revertNotice] in
             defer { link.endStart() }
             do {
-                return .success(try await MachineSteps.boot(link, bundle: bundle, recovery: recovery,
+                return .success(try await MachineSteps.boot(link, machineID: machineID,
+                                                            bundle: bundle, recovery: recovery,
                                                             provisioning: provisioning,
                                                             checkpointState: checkpointState,
+                                                            checkpointMedia: checkpointMedia,
                                                             notice: revertNotice, fresh: fresh,
                                                             discardingSavedState: discardingSavedState,
                                                             proceed: proceed))
@@ -495,6 +559,7 @@ final class MachineSession: Identifiable {
         switch result {
         case .failure(let failure):
             await failStart(failure)
+            if revertTo != nil { await controller?.reload() }   // the reverted hardware
         case .success(let outcome):
             hasSavedState = false   // consumed by this boot (restored, or discarded for a cold one)
             guard gen == generation else {
@@ -502,6 +567,7 @@ final class MachineSession: Identifiable {
                 // that didn't exist yet, so honor it now (`vmEnded` then cleans up).
                 await MachineSteps.forceStop(manager)
                 if !link.isLive { vmEnded() }
+                if revertTo != nil { await controller?.reload() }   // the reverted hardware
                 return
             }
             spec = outcome.spec
@@ -514,7 +580,8 @@ final class MachineSession: Identifiable {
             adaptor = nil
             // The boot recorded it on the link (restored or cold); main only adopts.
             adoptMedia(outcome.media)
-            runConsoleOffset = spec.guest == .linux ? outcome.consoleOffset : nil
+            // A resumed guest printed its boot long ago: a quiet first seconds proves nothing.
+            runConsoleOffset = spec.guest == .linux && !outcome.restored ? outcome.consoleOffset : nil
             if spec.guest == .linux {
                 consoleTail?.stop()
                 console.mark(outcome.restored ? "resumed" : "boot")
@@ -526,10 +593,18 @@ final class MachineSession: Identifiable {
             controller?.sessionDidStart(self)
             // Free space for the quit's Suspend, read now rather than on main at quit time.
             refreshBundleFacts()
+            // The boot stamped `firstBootedAt`/`lastBooted`: the listing adopts them.
+            await controller?.reload()
         }
     }
 
     private func failStart(_ failure: Error) async {
+        // A start that got as far as consuming the suspended state left none behind.
+        var failure = failure
+        if let consumed = failure as? MachineSteps.SavedStateConsumed {
+            hasSavedState = false
+            failure = consumed.underlying
+        }
         // The boot powers off what it made before throwing, but a power-off can fail: the run
         // lock goes only once the VM is confirmed down (§11 — never let another process at a
         // disk a VM still has open). Still up: keep the lock and the session live; the state
@@ -687,18 +762,26 @@ final class MachineSession: Identifiable {
     /// a Suspend in between would fingerprint the boot's spec with `installMedia.attached`
     /// still true, and the next Start would discard that saved state as stale.
     func eject(_ item: HeldMedia) async {
+        // Same gate as `insertMedia`, and only a medium this boot attached: a confirmation
+        // left open across a restart names an id from an earlier boot.
+        let gate = capabilities.hotPlug
+        guard gate.isAllowed, !inStartSequence else { error = gate.reason ?? MachineLink.busy; return }
+        guard media.contains(where: { $0.id == item.id }) else { error = "Already ejected."; return }
         guard link.beginHotPlug() else { error = MachineLink.busy; return }
         let install = item.isBoot ? spec.installMedia.flatMap { $0.attached ? $0.path : nil } : nil
         do {
             let written = try await MachineSteps.ejectMedia(link, id: item.id, bundle: bundle,
                                                             ejectingInstall: install)
             if let written { spec = written }
+            // The link is the record (a failed spec write still unplugged it, and a concurrent
+            // insert is on it too). Not while a save holds it: `foreignSaveEnded` adopts then.
+            if link.isLive, !link.isSuspending { adoptMedia(link.media) }
+            // The list row (and Settings' Boot from ISO) adopts the cleared install medium.
+            if written != nil { await controller?.reload() }
         } catch {
             self.error = VeloxError.brief(error)
+            if link.isLive, !link.isSuspending { adoptMedia(link.media) }
         }
-        // The link is the record (a failed spec write still unplugged it, and a concurrent
-        // insert is on it too). Not while a save holds it: `foreignSaveEnded` adopts then.
-        if link.isLive, !link.isSuspending { adoptMedia(link.media) }
     }
 
     // MARK: - Screen
@@ -808,6 +891,10 @@ final class MachineSession: Identifiable {
         // Read before they are cleared: this run's length and where its console began.
         let ranFor = startedAt.map { Date().timeIntervalSince($0) }
         let consoleOffset = runConsoleOffset
+        // A run this session (or the quit) ended — Suspend, Force Stop, a revert, a Shut Down —
+        // is no firmware refusal, however short and quiet it was.
+        let stoppedOnPurpose = link.savedThisRun || generation != bootGeneration
+            || shutdownRequested || shutdownOverdue || settlingForQuit || suspending
         consoleTail?.stop(); consoleTail = nil
         // Unconditionally: `spec` can predate the boot's (a Force Stop during it never adopts
         // `outcome.spec`), and the release is idempotent — a no-op for a non-user.
@@ -832,14 +919,38 @@ final class MachineSession: Identifiable {
         if link.savedThisRun { hasSavedState = true }
         state = hasSavedState ? .suspended : .stopped
         runConsoleOffset = nil
-        noteSecureBootBlock(ranFor: ranFor, consoleOffset: consoleOffset)
+        if !stoppedOnPurpose { noteSecureBootBlock(ranFor: ranFor, consoleOffset: consoleOffset) }
+        if spec.firstBootedAt == nil { recordFirstBootIfProven() }
         refreshBundleFacts()
         controller?.sessionDidStop(self)
-        if restartPending {
-            restartPending = false
-            // `Task.immediate` runs the start's gate and its `state = .starting` now, on main,
-            // so no Stopped frame renders mid-Restart.
-            Task.immediate { await self.start() }
+        startPendingRestart()
+    }
+
+    /// Start the Restart's boot once its run has ended and nothing holds the bundle. A
+    /// checkpoint operation still running keeps it pending (the start gate would refuse it,
+    /// silently dropping the Restart): `snapshotBusy`'s didSet calls this again when it clears.
+    /// A revert drops it instead (`activity`).
+    private func startPendingRestart() {
+        guard restartPending, !isLive, runLock == nil, !inStartSequence else { return }
+        if snapshotBusy {
+            if activity == .reverting { restartPending = false }
+            return
+        }
+        restartPending = false
+        // `Task.immediate` runs the start's gate and its `state = .starting` now, on main,
+        // so no Stopped frame renders mid-Restart.
+        Task.immediate { await self.start() }
+    }
+
+    /// A run ended on a VM with no first boot recorded: what it left on the disks decides
+    /// (`MachineSnapshots.provesFirstBoot`), read off main; the list adopts a stamp.
+    private func recordFirstBootIfProven() {
+        let bundle = self.bundle
+        Task {
+            let written = await Task.detached(priority: .utility) {
+                MachineSnapshots.recordFirstBootIfProven(bundle)
+            }.value
+            if written != nil { await controller?.reload() }
         }
     }
 
