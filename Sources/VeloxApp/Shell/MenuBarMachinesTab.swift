@@ -16,56 +16,123 @@ enum MenuBarTab: String, CaseIterable {
     }
 }
 
-/// The panel's VMs tab: one row per Velox VM — status dot, name, uptime, CPU/RAM — with
-/// Open / Start / Suspend / Shut Down inline, the rest in its context menu. Everything comes
-/// from `MachineController`; nothing here acts on a VM itself (§10).
+/// The panel's VMs tab: the Docker engine VM first, then one row per Velox VM — status dot,
+/// name, uptime, CPU/RAM — with Open and power controls inline, the rest in its context menu.
+/// Everything comes from `MachineController` / `EngineController`; nothing here acts on a VM
+/// itself (§10). Kept as plain as the Containers tab: no creation or navigation buttons.
 ///
 /// Costs nothing while the panel is closed: the list loads on first show (`loadIfNeeded`, the
 /// controller's `init` reads nothing) and the stats sampler is retained only while this tab is
 /// on screen with a VM running — its visible-only measurement (§8).
 struct MenuBarMachinesTab: View {
     @Environment(MachineController.self) private var machines
+    @Environment(EngineController.self) private var engine
 
     var body: some View {
         content
             .task { await machines.loadIfNeeded() }
-            .retaining(machines.sampler.retainer(.veloxMachines), while: machines.runningCount > 0)
+            .retaining(machines.sampler.retainer(.veloxMachines),
+                       while: machines.runningCount > 0 || engine.state.isRunning)
     }
 
     @ViewBuilder
     private var content: some View {
         let listings = machines.listings.filter { $0.spec != nil }
-        if machines.manifestError != nil {
-            MenuBarNote("Can't read VM list")
-            Button("Open Dashboard") { SidebarSelectionRequest.open(.machines) }
-                .controlSize(.small)
-                .frame(maxWidth: .infinity)
-        } else if !machines.hasLoaded {
-            ProgressView().controlSize(.small)
-                .frame(maxWidth: .infinity)
-                .padding(.vertical, 2)
-        } else if listings.isEmpty {
-            MenuBarNote("No virtual machines")
-            // The File menu's New VM…: the dashboard hosts the sheet.
-            Button("New VM…") {
-                AppPresence.openDashboard()
-                machines.beginNew()
-            }
-            .controlSize(.small)
-            .frame(maxWidth: .infinity)
-        } else {
-            // Existing sessions only: a row for a VM nobody touched yet takes its state from
-            // `hasSavedState`, so opening the panel never builds a session per VM.
-            MenuBarRows(count: listings.count) {
+        MenuBarRows(count: listings.count + 1) {
+            EngineQuickRow()
+            if machines.manifestError != nil {
+                MenuBarNote("Can't read VM list")
+            } else if machines.hasLoaded {
+                // Existing sessions only: a row for a VM nobody touched yet takes its state from
+                // `hasSavedState`, so opening the panel never builds a session per VM.
                 ForEach(listings) { listing in
                     MachineQuickRow(listing: listing, current: machines.existingSession(listing.id),
                                     hasSavedState: machines.hasSavedState(listing.id))
                 }
             }
-            Button("Open Virtual Machines") { SidebarSelectionRequest.open(.machines) }
-                .buttonStyle(.link).font(.caption)
         }
     }
+}
+
+/// The layout every row in the VMs tab shares, sized like `ContainerQuickRow`: status dot,
+/// name (click opens), a secondary line, and trailing controls.
+private struct QuickRowLayout<Detail: View, Controls: View>: View {
+    let status: MachineStatus
+    let name: String
+    let open: () -> Void
+    @ViewBuilder let detail: Detail
+    @ViewBuilder let controls: Controls
+
+    var body: some View {
+        HStack(alignment: .firstTextBaseline, spacing: 6) {
+            Circle().fill(status.tint)
+                .frame(width: 6, height: 6)
+                .help(status.help ?? status.text)
+            VStack(alignment: .leading, spacing: 1) {
+                Button(action: open) {
+                    Text(name)
+                        .font(.callout.weight(.medium))
+                        .lineLimit(1).truncationMode(.middle)
+                }
+                .buttonStyle(.plain)
+                .help("Open \(name)")
+                detail
+                    .font(.caption2.monospacedDigit())
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+            }
+            .frame(maxWidth: 200, alignment: .leading)
+            Spacer(minLength: 8)
+            HStack(spacing: 8) { controls }
+                .buttonStyle(.plain).foregroundStyle(.secondary)
+        }
+    }
+}
+
+/// The Docker engine VM: same row as any VM; Open shows its log, power is `EngineControl`.
+private struct EngineQuickRow: View {
+    @Environment(MachineController.self) private var machines
+    @Environment(EngineController.self) private var engine
+
+    var body: some View {
+        let status = MachineStatus.engine(engine, machines)
+        let control = EngineControl(engine, runsElsewhere: machines.engineRunsElsewhere)
+        QuickRowLayout(status: status, name: VMConfiguration.engineDisplayLabel, open: openLogs) {
+            if status.busy {
+                Text(status.text)
+            } else if let since = status.since {
+                HStack(spacing: 0) {
+                    UptimeLabel(since: since)
+                    if let usage = machines.engineUsage {
+                        Text(verbatim: " · \(Format.cpu(usage.cpuPercent)) · \(Format.bytes(usage.memoryBytes))")
+                    }
+                }
+            } else {
+                Text(status.text)
+            }
+        } controls: {
+            Button(action: openLogs) {
+                Label("Open Logs", systemImage: "doc.text.magnifyingglass").labelStyle(.iconOnly)
+            }
+            .help("Open Logs")
+            if let control {
+                Button { control.run() } label: {
+                    Label(control.title, systemImage: control.kind == .stop ? "power" : "play.fill")
+                        .labelStyle(.iconOnly)
+                }
+                .help(control.reason ?? control.title)
+                .disabled(!control.isEnabled)
+            } else {
+                ProgressView().controlSize(.mini).accessibilityLabel(status.text)
+            }
+        }
+        .contextMenu {
+            Button("Open Logs", action: openLogs)
+            Button("Settings…") { AppPresence.openSettings() }
+        }
+    }
+
+    private func openLogs() { SidebarSelectionRequest.open(.engineLogs) }
 }
 
 /// One Velox VM in the panel, sized like `ContainerQuickRow`.
@@ -90,26 +157,14 @@ private struct MachineQuickRow: View {
     }
 
     var body: some View {
-        HStack(alignment: .firstTextBaseline, spacing: 6) {
-            Circle().fill(status.tint)
-                .frame(width: 6, height: 6)
-                .help(status.help ?? status.text)
-            VStack(alignment: .leading, spacing: 1) {
-                Button { machines.openWindow(listing.id) } label: {
-                    Text(name)
-                        .font(.callout.weight(.medium))
-                        .lineLimit(1).truncationMode(.middle)
-                }
-                .buttonStyle(.plain)
-                .help("Open \(name)")
-                detail
-                    .font(.caption2.monospacedDigit())
-                    .foregroundStyle(.secondary)
-                    .lineLimit(1)
+        QuickRowLayout(status: status, name: name, open: { machines.openWindow(listing.id) }) {
+            detail
+        } controls: {
+            Button { machines.openWindow(listing.id) } label: {
+                Label("Open", systemImage: "macwindow").labelStyle(.iconOnly)
             }
-            .frame(maxWidth: 200, alignment: .leading)
-            Spacer(minLength: 8)
-            controls
+            .help("Open")
+            powerButton
         }
         .contextMenu { menu }
     }
@@ -151,18 +206,6 @@ private struct MachineQuickRow: View {
         } else {
             Text(status.text)
         }
-    }
-
-    @ViewBuilder
-    private var controls: some View {
-        HStack(spacing: 8) {
-            Button { machines.openWindow(listing.id) } label: {
-                Label("Open", systemImage: "macwindow").labelStyle(.iconOnly)
-            }
-            .help("Open")
-            powerButton
-        }
-        .buttonStyle(.plain).foregroundStyle(.secondary)
     }
 
     @ViewBuilder

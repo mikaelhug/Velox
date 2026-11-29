@@ -154,8 +154,10 @@ struct MachinesView: View {
                 .customizationID("owner")
                 .defaultVisibility(.hidden)
         } rows: {
-            TableRow(MachineRow.engine)
+            // The engine is a Velox VM like the others: first in the section, same row shape;
+            // only its actions differ (`engineMenu`).
             Section("Velox") {
+                TableRow(MachineRow.engine)
                 ForEach(rows.vm) { TableRow($0) }
             }
             if !rows.app.isEmpty {
@@ -461,7 +463,7 @@ private struct MachineNameCell: View {
 
     private var icon: String {
         switch row {
-        case .engine: return "shippingbox"
+        case .engine: return MachineSpec.Guest.linux.symbol
         case .vm(let id):
             return machines.listing(id)?.spec?.guest.symbol ?? "questionmark.square.dashed"
         case .app: return "desktopcomputer"
@@ -486,7 +488,9 @@ private struct MachineNameCell: View {
 
     private var subtitle: String? {
         switch row {
-        case .engine: return engine.activeWorkspace?.name
+        case .engine:
+            let os = MachineSpec.Guest.linux.displayName
+            return engine.activeWorkspace.map { "\(os) · \($0.name)" } ?? os
         case .vm(let id): return machines.listing(id)?.spec?.guest.displayName
         case .app(let key):
             return machines.foreignMachine(key)?.ownerLabel
