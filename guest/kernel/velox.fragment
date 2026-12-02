@@ -4,7 +4,8 @@
 # then `make olddefconfig`. Every `=y` here is something Velox deliberately needs
 # to boot under Apple Virtualization.framework and host stock dockerd — so the
 # final config is auditable and provably bare (no physical-HW drivers, no debug,
-# no tracing). Scripts/build-kernel.sh asserts the critical symbols actually stuck
+# no tracing; sole exceptions: Cilium's PERF_EVENTS, SCHEDSTATS and BTF, Kubernetes section).
+# Scripts/build-kernel.sh asserts the critical symbols actually stuck
 # after olddefconfig and runs moby's check-config.sh; never trust a raw append.
 #
 # Symbol names verified against the kernel's own Kconfig. Note CONFIG_VIRTIO_VSOCKETS
@@ -257,7 +258,7 @@ CONFIG_NFT_REDIR=y
 # from the rootfs), but it's kept for CONTAINER workloads: images that run their own
 # `iptables`/`ip6tables` (kube-proxy, network tools, …) rely on the shared kernel's
 # xt/compat support, which lives here even though their userspace binary ships in
-# the image, not the guest.
+# the image, not the guest. The Kubernetes/CNI matches are in the next section.
 CONFIG_NETFILTER_XTABLES=y
 CONFIG_NETFILTER_XT_NAT=y
 CONFIG_NETFILTER_XT_TARGET_MASQUERADE=y
@@ -266,6 +267,167 @@ CONFIG_NETFILTER_XT_MARK=y
 CONFIG_NETFILTER_XT_MATCH_ADDRTYPE=y
 CONFIG_NETFILTER_XT_MATCH_CONNTRACK=y
 CONFIG_NETFILTER_XT_MATCH_MULTIPORT=y
+
+# --- Kubernetes-in-Docker + CNI (kind, k3d, minikube; Cilium, Calico, Flannel) ---
+# Same container-workload policy as the xt block above: the guest never uses these,
+# but kube-proxy and CNI agents running in containers program the shared kernel.
+# Without them every ClusterIP is unreachable (all three kube-proxy modes fail) and
+# Cilium won't start. CONFIG_MODULES is off, so they must be built in — a container
+# can't modprobe its way around a gap. Still NO legacy iptables tables: iptables-nft
+# + NFT_COMPAT carry every xt match/target below (XT_TARGET_CT and XT_TARGET_TPROXY
+# accept NFT_COMPAT in place of IP_NF_RAW / IP_NF_MANGLE).
+#
+# nft expressions — kube-proxy nftables mode (numgen = service load balancing),
+# kindnet's network-policy nfqueue, Cilium/Envoy transparent proxying.
+CONFIG_NFT_NUMGEN=y
+CONFIG_NFT_HASH=y
+CONFIG_NFT_LIMIT=y
+CONFIG_NETFILTER_NETLINK_QUEUE=y
+CONFIG_NFT_QUEUE=y
+CONFIG_NFT_SOCKET=y
+CONFIG_NFT_TPROXY=y
+# xt matches/targets — kube-proxy iptables mode (comment, statistic = service load
+# balancing, mark), Calico, Cilium L7/FQDN policy (CT, TPROXY, socket). MATCH_MARK and
+# TARGET_MARK only select NETFILTER_XT_MARK above; listed so config checkers pass.
+CONFIG_NETFILTER_XT_MATCH_COMMENT=y
+CONFIG_NETFILTER_XT_MATCH_STATISTIC=y
+CONFIG_NETFILTER_XT_MATCH_MARK=y
+CONFIG_NETFILTER_XT_TARGET_MARK=y
+CONFIG_NETFILTER_XT_MATCH_PHYSDEV=y
+CONFIG_NETFILTER_XT_MATCH_RECENT=y
+CONFIG_NETFILTER_XT_MATCH_SOCKET=y
+CONFIG_NETFILTER_XT_TARGET_CT=y
+CONFIG_NETFILTER_XT_TARGET_TPROXY=y
+# ipset — kube-proxy ipvs mode, Calico, Cilium iptables masquerading.
+CONFIG_IP_SET=y
+CONFIG_IP_SET_HASH_IP=y
+CONFIG_IP_SET_HASH_IPPORT=y
+CONFIG_IP_SET_HASH_IPPORTIP=y
+CONFIG_IP_SET_HASH_IPPORTNET=y
+CONFIG_IP_SET_HASH_NET=y
+CONFIG_IP_SET_BITMAP_PORT=y
+CONFIG_NETFILTER_XT_SET=y
+# IPVS — kube-proxy ipvs mode (and Swarm's load balancer).
+CONFIG_IP_VS=y
+CONFIG_IP_VS_PROTO_TCP=y
+CONFIG_IP_VS_PROTO_UDP=y
+CONFIG_IP_VS_RR=y
+CONFIG_IP_VS_WRR=y
+CONFIG_IP_VS_SH=y
+CONFIG_IP_VS_NFCT=y
+CONFIG_IP_VS_IPV6=y
+CONFIG_NETFILTER_XT_MATCH_IPVS=y
+# Policy routing (`ip rule`) — Cilium's route reconciler fails "protocol not supported"
+# without it. IP_MULTIPLE_TABLES selects FIB_RULES.
+CONFIG_IP_ADVANCED_ROUTER=y
+CONFIG_IP_MULTIPLE_TABLES=y
+CONFIG_IPV6_MULTIPLE_TABLES=y
+# Overlay/tunnel devices — Flannel/Calico/Cilium VXLAN, Cilium GENEVE, Calico IPIP.
+CONFIG_VXLAN=y
+CONFIG_GENEVE=y
+CONFIG_DUMMY=y
+CONFIG_NET_IPIP=y
+# tc + BPF classifier/action — Cilium's datapath; FQ for its bandwidth manager.
+# NET_SCHED is the menu gate tinyconfig drops. The default qdisc is left unchanged.
+CONFIG_NET_SCHED=y
+CONFIG_NET_CLS_ACT=y
+CONFIG_NET_SCH_INGRESS=y
+CONFIG_NET_CLS_BPF=y
+CONFIG_NET_ACT_BPF=y
+CONFIG_NET_SCH_FQ=y
+# Cilium base requirements (perf ring buffer for its monitor, sched stats, AF_ALG hash).
+# BPF_EVENTS (tracing) is deliberately NOT here until a measured Cilium need proves it.
+CONFIG_PERF_EVENTS=y
+CONFIG_SCHEDSTATS=y
+CONFIG_CRYPTO_SHA1=y
+CONFIG_CRYPTO_SHA256=y
+CONFIG_CRYPTO_USER_API_HASH=y
+# Kernel BTF — Cilium 1.20 loads its socket-LB programs with CO-RE and crash-loops
+# without /sys/kernel/btf/vmlinux ("no BTF found", measured). BTF needs DWARF at build
+# time only: `Image` is stripped, so only the compact .BTF section is carried. The
+# DEBUG_KERNEL gate exposes the debug-info choice; nothing under it is turned on here.
+CONFIG_DEBUG_KERNEL=y
+CONFIG_DEBUG_INFO_DWARF_TOOLCHAIN_DEFAULT=y
+CONFIG_DEBUG_INFO_BTF=y
+# net_cls classid — Cilium probes bpf_get_cgroup_classid for cgroup/sock_addr programs
+# and exits fatally without it (measured).
+CONFIG_CGROUP_NET_CLASSID=y
+# Socket diag — Cilium's sock-diag probes (it fatally reported missing INET_UDP_DIAG).
+# Its UDP socket termination for deleted backends still needs BPF_EVENTS (BPF socket
+# iterators are tracing programs), which is not carried.
+CONFIG_INET_DIAG=y
+CONFIG_INET_UDP_DIAG=y
+CONFIG_INET_DIAG_DESTROY=y
+CONFIG_NETLINK_DIAG=y
+# XFRM netlink — Cilium probes it at startup; ESP for its IPsec mode.
+CONFIG_XFRM=y
+CONFIG_XFRM_USER=y
+CONFIG_XFRM_ALGO=y
+CONFIG_INET_ESP=y
+
+# --- Container workload extras: logging, fault injection, virtual NICs, SCTP, storage ---
+# Same container-workload policy: nothing in the guest uses these; images do, and every
+# one works on Docker Desktop / OrbStack / distro kernels.
+#
+# nft/xt logging — firewall debugging, NetworkPolicy audit (Calico Log, Cilium/Antrea).
+# XT_TARGET_LOG selects NF_LOG_SYSLOG. (nft_objref is part of nf_tables core.)
+CONFIG_NFT_LOG=y
+CONFIG_NF_LOG_SYSLOG=y
+CONFIG_NETFILTER_NETLINK_LOG=y
+CONFIG_NETFILTER_XT_TARGET_LOG=y
+CONFIG_NETFILTER_XT_TARGET_NFLOG=y
+# xt extras — Calico iptables dataplane, kube-router, `-j REJECT` and rate-limit scripts.
+# The xt REJECT targets live under the IP{,6}_NF_IPTABLES menus. Since 6.x those are
+# just gates (they select NETFILTER_XTABLES); the legacy ip_tables code and its tables
+# need NETFILTER_XTABLES_LEGACY, pinned off here, so this adds no legacy iptables.
+CONFIG_IP_NF_IPTABLES=y
+CONFIG_IP6_NF_IPTABLES=y
+CONFIG_IP_NF_TARGET_REJECT=y
+CONFIG_IP6_NF_TARGET_REJECT=y
+# rpfilter — Calico's iptables dataplane anti-spoofing check (`-m rpfilter`, raw table).
+CONFIG_IP_NF_MATCH_RPFILTER=y
+CONFIG_IP6_NF_MATCH_RPFILTER=y
+# CONFIG_NETFILTER_XTABLES_LEGACY is not set
+CONFIG_NETFILTER_XT_MATCH_LIMIT=y
+CONFIG_NETFILTER_XT_MATCH_HASHLIMIT=y
+CONFIG_NETFILTER_XT_MATCH_IPRANGE=y
+CONFIG_NETFILTER_XT_MATCH_OWNER=y
+CONFIG_NFT_CONNLIMIT=y
+# tc fault injection + shaping — netem latency/loss, tbf/htb bandwidth, ifb ingress
+# shaping (Chaos Mesh, Litmus, Pumba). Opt-in per device; the default qdisc is unchanged.
+CONFIG_NET_SCH_NETEM=y
+CONFIG_NET_SCH_TBF=y
+CONFIG_NET_SCH_HTB=y
+CONFIG_NET_SCH_PRIO=y
+CONFIG_NET_CLS_U32=y
+CONFIG_NET_CLS_FW=y
+CONFIG_NET_ACT_MIRRED=y
+CONFIG_IFB=y
+# Virtual NICs — /dev/net/tun (WireGuard-go, Tailscale, slirp), Docker macvlan/ipvlan
+# networks, Multus secondary interfaces.
+CONFIG_TUN=y
+CONFIG_MACVLAN=y
+CONFIG_IPVLAN=y
+# SCTP — Kubernetes Services/NetworkPolicies with `protocol: SCTP`.
+CONFIG_IP_SCTP=y
+CONFIG_NF_CT_PROTO_SCTP=y
+CONFIG_NETFILTER_XT_MATCH_SCTP=y
+# cgroups — hugepages-* pod admission, kubelet misc/rdma controllers, and
+# `docker run --device-{read,write}-{bps,iops}` (blkio throttling).
+CONFIG_HUGETLBFS=y
+CONFIG_CGROUP_HUGETLB=y
+CONFIG_CGROUP_MISC=y
+CONFIG_CGROUP_RDMA=y
+CONFIG_BLK_DEV_THROTTLING=y
+# Storage for CSI drivers — device-mapper thin pools (Longhorn), configfs, NFS-backed
+# PersistentVolumes. MD and NETWORK_FILESYSTEMS are the menu gates tinyconfig drops.
+CONFIG_MD=y
+CONFIG_BLK_DEV_DM=y
+CONFIG_DM_THIN_PROVISIONING=y
+CONFIG_CONFIGFS_FS=y
+CONFIG_NETWORK_FILESYSTEMS=y
+CONFIG_NFS_FS=y
+CONFIG_NFS_V4=y
 
 # --- Namespaces (all of them) ---
 CONFIG_NAMESPACES=y

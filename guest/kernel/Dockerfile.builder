@@ -11,6 +11,8 @@ FROM ${KERNEL_BUILDER_IMAGE}
 # curl/xz/gpg for fetching+verifying the kernel.org tarball inside the volume.
 # (No cpio/kmod/gzip: the guest has no initramfs, the kernel is monolithic — no
 # modules — and the tarball is .tar.xz with an uncompressed arm64 `Image`.)
+# pahole generates the kernel BTF (CONFIG_DEBUG_INFO_BTF) that Cilium's CO-RE programs need;
+# python3 is required by tools/bpf/resolve_btfids (libbpf header generation) for that build.
 RUN apt-get update && apt-get install -y --no-install-recommends \
         build-essential \
         bc \
@@ -23,6 +25,8 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
         ca-certificates \
         curl \
         gnupg \
+        pahole \
+        python3 \
     && rm -rf /var/lib/apt/lists/*
 
 WORKDIR /build

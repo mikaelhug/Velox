@@ -306,8 +306,11 @@ The binding architecture:
   — the only tools dockerd shells out to) comes from Alpine packages, so there is a
   small `/lib`. dockerd runs its **native nftables firewall backend** (pillar #5), so
   it drives the `nft` binary directly and the legacy `iptables`/`ip6tables` (iptables-nft)
-  packages are **not** shipped. The kernel still carries full nft/xt support (fragment)
-  for container workloads that run their own `iptables`. Eliminating the musl `/lib`
+  packages are **not** shipped. The kernel still carries nft/xt support (fragment)
+  for container workloads that run their own `iptables`, plus what Kubernetes-in-Docker
+  needs (kube-proxy all modes, ipset, IPVS, policy routing, overlays, tc/BPF for Cilium) —
+  built in, since `CONFIG_MODULES` is off. Never the legacy iptables tables: containers use
+  iptables-nft over `NFT_COMPAT`. Eliminating the musl `/lib`
   entirely (fully-static nft + mke2fs from source → a pure scratch tree) is a noted
   follow-up toward the leaner footprint.
 - **Multi-arch emulation is baked in and registered by `vinit` at boot** — three static

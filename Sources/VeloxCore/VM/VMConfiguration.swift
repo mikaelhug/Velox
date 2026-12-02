@@ -196,6 +196,10 @@ public enum VMConfiguration {
             // bind mount 2.45 → 1.67 s. An older kernel without the patch ignores the unknown
             // parameter; `virtiofs.velox_fast=0` in VELOX_KCMDLINE_EXTRA turns it off.
             + " virtiofs.velox_fast=1"
+            // DUMMY and IFB are built in for container workloads (Cilium, tc ingress shaping),
+            // and built-in drivers pre-create dummy0 / ifb0 / ifb1 in the root netns, where every
+            // `--network host` container sees them. Workloads create their own on demand.
+            + " dummy.numdummies=0 ifb.numifbs=0"
         // Optional host-supplied extra kernel parameters, appended LAST so a
         // duplicated key overrides the defaults (kernel takes the last value).
         // Used for scheduler A/B tuning, e.g. VELOX_KCMDLINE_EXTRA="preempt=full".

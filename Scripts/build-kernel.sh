@@ -67,6 +67,14 @@ REQUIRED_SYMBOLS=(
     RANDOMIZE_BASE STACKPROTECTOR_STRONG FORTIFY_SOURCE SLAB_FREELIST_HARDENED SLAB_FREELIST_RANDOM
     CC_OPTIMIZE_FOR_PERFORMANCE TRANSPARENT_HUGEPAGE
     KVM
+    # Kubernetes-in-Docker / CNI (kube-proxy all modes, Cilium) — see the fragment section.
+    NFT_NUMGEN NETFILTER_XT_MATCH_COMMENT NETFILTER_XT_MATCH_STATISTIC NETFILTER_XT_TARGET_CT
+    IP_SET IP_VS IP_MULTIPLE_TABLES FIB_RULES VXLAN NET_SCH_INGRESS NET_CLS_BPF
+    INET_UDP_DIAG XFRM_USER DEBUG_INFO_BTF CGROUP_NET_CLASSID
+    IP_NF_MATCH_RPFILTER IP6_NF_MATCH_RPFILTER IP_VS_IPV6
+    # Container workload extras — logging, tc fault injection, virtual NICs, SCTP, storage.
+    NFT_LOG NETFILTER_XT_TARGET_LOG IP_NF_TARGET_REJECT IP6_NF_TARGET_REJECT NET_SCH_NETEM NET_SCH_TBF
+    TUN MACVLAN IPVLAN IP_SCTP CGROUP_HUGETLB BLK_DEV_THROTTLING BLK_DEV_DM NFS_FS
 )
 
 if ! command -v docker >/dev/null 2>&1; then
@@ -195,9 +203,9 @@ report="$(CONFIG=.config bash /tmp/check-config.sh .config 2>&1 || true)"
 echo "$report"
 # Symbols moby check-config still lists as "generally necessary" but that Velox
 # deliberately omits: the legacy iptables/ip6tables xtables TABLES (we run the
-# nftables firewall backend instead), and IPVS (single-node Docker never uses it,
-# only Swarm/kube load-balancing). Their absence must NOT fail the build.
-expected_missing="CONFIG_(IP_NF_(IPTABLES|FILTER|MANGLE|RAW|NAT|TARGET_MASQUERADE)|IP6_NF_(IPTABLES|FILTER|MANGLE|RAW|NAT|TARGET_MASQUERADE)|NETFILTER_XT_MATCH_IPVS|IP_VS)"
+# nftables firewall backend; containers use iptables-nft). Their absence must NOT
+# fail the build. IPVS is carried (kube-proxy ipvs mode), so a loss of it does.
+expected_missing="CONFIG_(IP_NF_(IPTABLES|FILTER|MANGLE|RAW|NAT|TARGET_MASQUERADE)|IP6_NF_(IPTABLES|FILTER|MANGLE|RAW|NAT|TARGET_MASQUERADE))"
 # Strip ANSI, isolate the "Generally Necessary" block, and flag only missing
 # CONFIG_ symbols (the real kernel-config gaps). Never host-tooling lines such as
 # "apparmor: enabled, but apparmor_parser missing": those reflect the build-host

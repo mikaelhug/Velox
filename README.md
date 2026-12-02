@@ -257,6 +257,35 @@ macOS address, so use `publishHostIP` instead; and a specific `publishHostIP`
 can't be applied to ports below 1024, which fall back to host-only with a
 warning.
 
+## Kubernetes in Docker
+
+Velox ships no Kubernetes of its own, but its kernel carries what kind, k3d and
+minikube (docker driver) need: kube-proxy in `iptables`, `nftables` and `ipvs`
+mode, ipset, policy routing, VXLAN/GENEVE/IPIP overlays and the tc/BPF datapath
+for Cilium, Calico and Flannel. Containers use `iptables-nft`; the legacy
+iptables tables are not built. Cilium runs with kube-proxy replacement (kernel
+BTF is built in); its UDP socket termination for deleted backends is not
+available, as the kernel carries no BPF tracing. Also built in: nft/xt logging
+(from containers use `NFLOG` or `log group N`; plain `LOG` text stays off the
+guest console, as on Docker Desktop), `tc` fault
+injection (netem, tbf, htb, ifb), `/dev/net/tun`, macvlan/ipvlan, SCTP, hugetlb
+and blkio-throttle cgroups, device-mapper thin pools and NFS.
+
+inotify limits match Docker Desktop (`max_user_instances=8192`,
+`max_user_watches=1048576`) and are set at every boot, so large kind clusters
+start without manual sysctls. The Resource Saver never stops the engine while a
+container is running, paused or restarting; a lab of long-running containers is
+never napped underneath you.
+
+**Known gap — kind multi-node DNS.** Velox's dockerd uses the nftables firewall
+backend. kind's node entrypoint rewrites Docker's embedded-DNS rules with
+`iptables-save`, finds none, yet still points the node's `/etc/resolv.conf` at
+the host IP, so `kubeadm join` can't resolve the control plane (`lookup
+…-control-plane on 192.168.64.1:53: no such host` or `server misbehaving`). Single-node
+clusters work. For multi-node, use a derived node image that mirrors the
+`docker-dns` nft rules for the host IP. This needs a fix in kind; Velox will
+track it.
+
 ## Performance
 
 Measured on 2026-10-11 against Docker Desktop 4.94.0 and OrbStack 2.2.3 in **one campaign**:

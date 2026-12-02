@@ -160,6 +160,7 @@ fn main() {
     enable_ip_forwarding();
     tune_network_sysctls(); // survive published-port connection churn (TIME_WAIT/port exhaustion)
     tune_memory_sysctls();  // no periodic kcompactd wakeups at idle
+    tune_fs_sysctls();      // inotify limits for many-container workloads (kind nodes)
     let early_gw = if data_ok && !any_restart_policy_container() { cached_gateway() } else { None };
     let mut early_pid = -1;
     if let Some(gw) = early_gw {
@@ -515,6 +516,9 @@ fn tune_network_sysctls() {
         // leaves via VZNAT.
         ("/proc/sys/net/ipv4/ip_nonlocal_bind", "1"),
         ("/proc/sys/net/ipv6/ip_nonlocal_bind", "1"),
+        // NET_IPIP is built in: without this every new netns (every container) registers
+        // and later tears down its own fallback `tunl0`. Calico IPIP creates tunl0 itself.
+        ("/proc/sys/net/core/fb_tunnels_only_for_init_net", "1"),
     ] {
         if let Err(e) = std::fs::write(path, val) { log!("sysctl {path}={val} failed: {e}"); }
     }
@@ -531,6 +535,20 @@ fn tune_network_sysctls() {
 fn tune_memory_sysctls() {
     let (path, val) = ("/proc/sys/vm/compaction_proactiveness", "0");
     if let Err(e) = std::fs::write(path, val) { log!("sysctl {path}={val} failed: {e}"); }
+}
+
+/// inotify limits matching Docker Desktop and OrbStack. The kernel defaults (128 instances per
+/// user) are shared by every container's root: each kind node runs systemd + kubelet +
+/// containerd, so a few nodes exhaust them and the rest never boot. Limits only — a watch costs
+/// memory when it is created, not when it is allowed. Set at every boot, so a restart or a
+/// Resource Saver nap never loses them.
+fn tune_fs_sysctls() {
+    for (path, val) in [
+        ("/proc/sys/fs/inotify/max_user_instances", "8192"),
+        ("/proc/sys/fs/inotify/max_user_watches", "1048576"),
+    ] {
+        if let Err(e) = std::fs::write(path, val) { log!("sysctl {path}={val} failed: {e}"); }
+    }
 }
 
 fn iface_up(s: RawFd, name: &str) {
