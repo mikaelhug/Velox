@@ -550,7 +550,10 @@ private func blockingHardwareModel() -> MacInstaller.RestoreImage? {
     equal(MacInstaller.cacheName("26B131"), "26B131", "plain build kept")
 
     // Provisioning: VZ's own validation, short messages, nothing stored.
-    let good = MacInstaller.Provisioning(fullName: "Velox Test", username: "velox", password: "s3cret")
+    // VZ validates the password against the HOST's account password policy, so a managed Mac
+    // (e.g. 16+ chars, 3 of 4 character types) rejected the old "s3cret". Use one that meets
+    // any reasonable policy so this passes on every machine, not just CI.
+    let good = MacInstaller.Provisioning(fullName: "Velox Test", username: "velox", password: "Velox-Test-12345678")
     equal(good.validationMessage(), nil, "valid account")
     equal(MacInstaller.Provisioning(fullName: "", username: "velox", password: "s3cret").validationMessage(),
           "Enter a full name.", "40001 empty full name")
