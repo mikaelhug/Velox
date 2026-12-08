@@ -76,6 +76,10 @@ private struct HorizontalScrollerSuppressor: NSViewRepresentable {
     final class Coordinator {
         private weak var scrollView: NSScrollView?
         private let memory: TableScrollMemory?
+        /// The position to restore once the table is mounted with content (`tryRestore`).
+        /// One restore per table instance — no position, nothing pending.
+        private var pendingOrigin: NSPoint?
+        private var restored = false
         // nonisolated(unsafe): deinit is nonisolated and removeObserver is
         // thread-safe; the tokens are written once from the main actor.
         nonisolated(unsafe) private var observer: NSObjectProtocol?
@@ -84,7 +88,12 @@ private struct HorizontalScrollerSuppressor: NSViewRepresentable {
         init(memory: TableScrollMemory?) { self.memory = memory }
 
         func attach(around probe: NSView) {
-            guard scrollView == nil else { return }
+            if let sv = scrollView {
+                // Later ladder beats while already attached: the first chance at a
+                // restore may have found no rows yet (rebuild raced the store) — retry.
+                tryRestore(in: sv)
+                return
+            }
             guard let sv = Self.find(around: probe) else { return }
             scrollView = sv
             apply()
@@ -95,7 +104,8 @@ private struct HorizontalScrollerSuppressor: NSViewRepresentable {
                 MainActor.assumeIsolated { self?.apply() }
             }
             guard let memory else { return }
-            if let origin = memory.origin { restore(origin, in: sv) }
+            pendingOrigin = memory.origin
+            tryRestore(in: sv)
             // Record every scroll — the clip view's bounds origin IS the scroll position.
             // Only while on screen: a table being torn down for a rebuild resets its clip
             // view, and that must not overwrite the position the new table restores.
@@ -112,12 +122,42 @@ private struct HorizontalScrollerSuppressor: NSViewRepresentable {
         }
 
         /// Scroll the rebuilt table back to where the old one was, clamped to its content.
-        private func restore(_ origin: NSPoint, in sv: NSScrollView) {
+        ///
+        /// Never through `NSClipView.scroll(to:)`: that posts the bounds change, which
+        /// synchronously drives `NSScrollView → NSTableView.prepareContentInRect` → row-view
+        /// materialization into SwiftUI's `AppKitOutlineTableCoordinator` from this dispatch-
+        /// timer slot. When the beat lands mid-row-update (a `.id(heightPattern)` rebuild is
+        /// naturally correlated with container-list churn, and bursts follow a wake), the
+        /// coordinator fetched a row item's subgraph mid-flux and AttributeGraph aborted —
+        /// `AG::precondition_failure` in `outlineView(_:viewFor:item:)`, crash 8CECFFD2
+        /// (v1.14.2). User scrolls are safe because AppKit event context never runs inside a
+        /// SwiftUI transaction; a raw timer has no such guarantee, so the restore must not
+        /// force content preparation at all. Move the origin un-posted (pure geometry —
+        /// the bounds handler never runs), sync the scrollers, and let the next normal
+        /// layout pass populate rows — the window-resize context the same machinery is
+        /// proven in.
+        private func tryRestore(in sv: NSScrollView) {
+            guard !restored, let origin = pendingOrigin else { return }
+            // Wait for a mounted table with real content: an unmounted view half-way
+            // through teardown, or a rebuild that raced ahead of the store, would otherwise
+            // get restore-gated to an empty origin — and poke SwiftUI mid-teardown.
+            guard sv.window != nil,
+                  let tv = sv.documentView as? NSTableView,
+                  tv.numberOfRows > 0, tv.frame.height > 0 else { return }
+            restored = true
+            pendingOrigin = nil
             let clip = sv.contentView
-            guard let doc = sv.documentView else { return }
-            let maxY = max(doc.frame.height - clip.bounds.height, clip.bounds.origin.y)
-            clip.scroll(to: NSPoint(x: clip.bounds.origin.x, y: min(origin.y, maxY)))
+            let maxY = max(tv.frame.height - clip.bounds.height, clip.bounds.origin.y)
+            let target = NSPoint(x: clip.bounds.origin.x, y: min(origin.y, maxY))
+            let wasPosting = clip.postsBoundsChangedNotifications
+            clip.postsBoundsChangedNotifications = false
+            clip.setBoundsOrigin(target)
+            clip.postsBoundsChangedNotifications = wasPosting
             sv.reflectScrolledClipView(clip)
+            tv.needsLayout = true
+            // The un-posted origin change skipped the bounds observer — record the
+            // clamped position ourselves, as that observer would have.
+            memory?.origin = target
         }
 
         private func apply() {
