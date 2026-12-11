@@ -4,7 +4,9 @@
 # then `make olddefconfig`. Every `=y` here is something Velox deliberately needs
 # to boot under Apple Virtualization.framework and host stock dockerd — so the
 # final config is auditable and provably bare (no physical-HW drivers, no debug,
-# no tracing; sole exceptions: Cilium's PERF_EVENTS, SCHEDSTATS and BTF, Kubernetes section).
+# no tracing; sole exceptions: Cilium's PERF_EVENTS, SCHEDSTATS and BTF,
+# CONFIG_IKCONFIG (/proc/config.gz — pure diagnosability), the nested-virtualization
+# section, and the container-workload sections below: Kubernetes, extras, storage).
 # Scripts/build-kernel.sh asserts the critical symbols actually stuck
 # after olddefconfig and runs moby's check-config.sh; never trust a raw append.
 #
@@ -151,12 +153,19 @@ CONFIG_PRINTK_TIME=y
 # Velox's root filesystem is a compressed read-only erofs image on a virtio-blk
 # disk, mounted directly by the kernel (root=/dev/vda rootfstype=erofs, no
 # initramfs). Built-in (=y) so the kernel can mount root with no modules. lz4 is the
-# only decompressor carried (it ships with EROFS_FS_ZIP; make-guest packs with lz4hc)
-# — no zstd decompressor for an image variant we never build.
+# only decompressor erofs itself carries: EROFS_FS_ZIP_LZMA is upstream default-y and
+# pinned off below — unpinned it silently ships the whole XZ decoder chain in the
+# Image (XZ_DEC, every arch BCJ decoder: X86/POWERPC/ARM/ARMTHUMB/ARM64/SPARC/RISCV,
+# plus XZ_DEC_MICROLZMA) for a packing mode
+# make-guest never emits (it packs with lz4hc). A zstd decompressor is in the Image
+# only via btrfs's select tail (see the XFS/btrfs storage section below) —
+# EROFS_FS_ZIP_ZSTD stays off, so an erofs zstd variant would need only the erofs
+# glue, not the decompressor.
 # erofs lives under the MISC_FILESYSTEMS menu, which tinyconfig turns off — gate it on.
 CONFIG_MISC_FILESYSTEMS=y
 CONFIG_EROFS_FS=y
 CONFIG_EROFS_FS_ZIP=y
+# CONFIG_EROFS_FS_ZIP_LZMA is not set
 
 # --- Swap: a disk-backed swapfile on the data disk (Resources › Swap setting) ---
 # vinit creates a swapfile under /var/lib/docker and swapon()s it when the host
@@ -428,6 +437,41 @@ CONFIG_CONFIGFS_FS=y
 CONFIG_NETWORK_FILESYSTEMS=y
 CONFIG_NFS_FS=y
 CONFIG_NFS_V4=y
+# XFS and btrfs for container images — same container-workload policy as the rest
+# of this section: nothing in the guest mounts them (the data disk stays ext4), and
+# images do: mkfs/mount tests, reflink "block sharing" (cp --reflink, snapshots),
+# storage-CI jobs. Parity reference (checked 2026-12, LinuxKit 6.18 config-aarch64
+# + OrbStack's public issue tracker): Docker Desktop builds XFS in with quotas and
+# POSIX ACLs and ships btrfs as a MODULE (OrbStack runs its own data volume on
+# btrfs). CONFIG_MODULES is off here (monolithic), so btrfs built-in is the only way
+# a container ever gets it. XFS v5 reflink needs no extra symbol; loop devices (in
+# the misc section below) provide the `mount -o loop` path. BTRFS_FS drags its
+# upstream select tail in as well (ZSTD/ZLIB/LZO compress+decompress, RAID6_PQ,
+# XOR_BLOCKS, XXHASH, crypto libs) — most of this section's Image cost.
+# XFS_QUOTA's `select QUOTACTL` makes quotactl(2)/quotactl_fd(2) live guest syscalls
+# (CAP_SYS_ADMIN-gated; generic CONFIG_QUOTA stays off). Deliberately off: the
+# deprecated V4 and ascii-ci (case-insensitive) on-disk formats — upstream default-n,
+# removal Sept 2030, "to close off an attack surface, say N" (Docker Desktop still
+# carries them); XFS_ONLINE_SCRUB (upstream default y; scrub pulls live-hooks/
+# drain-intents/memory-bufs and its repair child adds btree-in-mem — enabling it
+# also turns its repair child back on, but NOT scrub-stats: XFS_ONLINE_SCRUB_STATS
+# additionally depends on DEBUG_FS, which this kernel keeps off); XFS_RT (off today
+# only via its BLK_DEV_ZONED default chain); btrfs sanity tests/debug/assert/
+# experimental. RAID6_PQ_BENCHMARK is pinned off too: upstream default y, it runs an
+# 8-algorithm (arm64: int1x/2x/4x/8 + neonx1/2/4/8; 16 is the static array cap)
+# × 800-rep boot-time calibration initcall on EVERY boot (Docker
+# Desktop defers it to btrfs module load; this kernel has no modules) — with it off,
+# raid6 takes the last-registered NEON implementation, the designed default. The
+# off-pins here are asserted by build-kernel.sh's negative gate — keep both lists
+# in sync.
+CONFIG_XFS_FS=y
+CONFIG_XFS_QUOTA=y
+CONFIG_XFS_POSIX_ACL=y
+# CONFIG_XFS_ONLINE_SCRUB is not set
+# CONFIG_XFS_RT is not set
+CONFIG_BTRFS_FS=y
+CONFIG_BTRFS_FS_POSIX_ACL=y
+# CONFIG_RAID6_PQ_BENCHMARK is not set
 
 # --- Namespaces (all of them) ---
 CONFIG_NAMESPACES=y
@@ -465,10 +509,23 @@ CONFIG_BPF_JIT=y
 CONFIG_BPF_JIT_ALWAYS_ON=y
 # Loop devices for *container workloads* (same policy as keeping xt for in-container
 # iptables): privileged CI jobs build/mount disk images with `mount -o loop`/losetup,
-# and Docker Desktop's kernel carries this. MIN_COUNT=0 = no devices pre-created;
-# everything is on demand via /dev/loop-control, so it costs nothing until used.
+# and Docker Desktop's kernel carries this. MIN_COUNT=8 (upstream default, DD parity).
+# Why devices must pre-date containers: a container's /dev is runc's private tmpfs,
+# seeded as a SNAPSHOT of the guest devtmpfs when the container starts. The kernel
+# creates a dynamic loop device fully synchronously inside LOOP_CTL_GET_FREE
+# (loop_add -> add_disk -> devtmpfs, wait_for_completion before the ioctl returns),
+# but into the guest devtmpfs — which an already-started container never re-reads.
+# With 0 pre-created devices the first node therefore always materializes after the
+# caller's snapshot, and the open-by-name fails inside that container: util-linux
+# loses with ENOENT and prints "device node /dev/loopN (7:N) is lost. You may use
+# mknod(1) to recover it." (a userspace diagnostic — mknod does recover in
+# --privileged); busybox losetup, though it is loop-control aware, fails the same on
+# the open. 8 nodes predate every container, so mounting works first try; a 9th
+# concurrent loop in an already-started container needs mknod or a fresh container —
+# 8 is a pragmatic cap, not a kernel limit. Measured on 7.3.8: MIN_COUNT=0 broken for
+# the very workloads this exists for, 8 fixes it.
 CONFIG_BLK_DEV_LOOP=y
-CONFIG_BLK_DEV_LOOP_MIN_COUNT=0
+CONFIG_BLK_DEV_LOOP_MIN_COUNT=8
 # /proc/config.gz — the running guest's exact kernel config, introspectable via a
 # privileged container (`nsenter -t1 -m -- zcat /proc/config.gz`). The built .config
 # never leaves the build container, so without this, runtime config questions mean

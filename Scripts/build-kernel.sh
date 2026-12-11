@@ -50,14 +50,16 @@ CHECKCONFIG_URL="https://raw.githubusercontent.com/moby/moby/${CHECKCONFIG_REF}/
 VERIFY_GPG="${VERIFY_GPG:-0}"
 
 # Critical symbols whose silent loss (unmet dep after olddefconfig) would mean a
-# kernel that won't boot under VZ or won't host dockerd. Asserted post-merge.
+# kernel that won't boot under VZ, won't host stock dockerd, or would silently drop
+# declared container-workload parity (the group comments carry each group's "why").
+# Asserted post-merge; a failed assert is always build-blocking.
 REQUIRED_SYMBOLS=(
     PCI PCI_HOST_GENERIC VIRTIO VIRTIO_PCI
     VIRTIO_BLK VIRTIO_NET VIRTIO_CONSOLE VIRTIO_BALLOON HW_RANDOM_VIRTIO
     VSOCKETS VIRTIO_VSOCKETS
     FUSE_FS VIRTIO_FS BINFMT_MISC
     FILE_LOCKING FHANDLE INOTIFY_USER
-    EROFS_FS EROFS_FS_ZIP EXT4_FS EXT4_FS_SECURITY OVERLAY_FS TMPFS TMPFS_XATTR DEVTMPFS DEVTMPFS_MOUNT BINFMT_ELF SWAP
+    EROFS_FS EROFS_FS_ZIP EXT4_FS EXT4_FS_SECURITY EXT4_FS_POSIX_ACL OVERLAY_FS TMPFS TMPFS_XATTR TMPFS_POSIX_ACL DEVTMPFS DEVTMPFS_MOUNT BINFMT_ELF SWAP
     NET INET BRIDGE VETH BRIDGE_NETFILTER
     NETFILTER NF_CONNTRACK NF_NAT NF_TABLES NFT_NAT NFT_MASQ NFT_COMPAT
     NFT_FIB_IPV4 NFT_FIB_IPV6 NFT_FIB_INET NFT_REDIR
@@ -74,8 +76,23 @@ REQUIRED_SYMBOLS=(
     IP_NF_MATCH_RPFILTER IP6_NF_MATCH_RPFILTER IP_VS_IPV6
     # Container workload extras — logging, tc fault injection, virtual NICs, SCTP, storage.
     NFT_LOG NETFILTER_XT_TARGET_LOG IP_NF_TARGET_REJECT IP6_NF_TARGET_REJECT NET_SCH_NETEM NET_SCH_TBF
-    TUN MACVLAN IPVLAN IP_SCTP CGROUP_HUGETLB BLK_DEV_THROTTLING BLK_DEV_DM NFS_FS
+    TUN MACVLAN IPVLAN IP_SCTP CGROUP_HUGETLB BLK_DEV_THROTTLING BLK_DEV_DM DM_THIN_PROVISIONING
+    NFS_FS NFS_V4 CONFIGFS_FS BLK_DEV_LOOP
+    # Container storage filesystems — XFS (incl. reflink block sharing) + btrfs.
+    # Docker Desktop parity; see the fragment section for the deliberate offs.
+    XFS_FS XFS_QUOTA XFS_POSIX_ACL
+    BTRFS_FS BTRFS_FS_POSIX_ACL
 )
+# Deliberate-off symbols: default-y-class pins ("# not set" in the fragment) asserted
+# OFF after the merge below so no upstream default, rename or dep change can silently
+# resurrect one. Resurrection = turned back on — fail. Vanished = the pin dropped out
+# of .config entirely (upstream removal OR rename; from .config alone they are
+# indistinguishable, and a renamed default-y successor would otherwise come back
+# unnoticed) — also fail: the weekly auto-release has no human to read a note.
+# XFS_ONLINE_SCRUB (default y), XFS_RT (default-chained to BLK_DEV_ZONED),
+# RAID6_PQ_BENCHMARK (default y), EROFS_FS_ZIP_LZMA (default y; the XZ decoder
+# chain), WLAN (menuconfig default y), MQ_IOSCHED_DEADLINE (default y).
+REQUIRED_OFF_SYMBOLS="XFS_ONLINE_SCRUB XFS_RT RAID6_PQ_BENCHMARK EROFS_FS_ZIP_LZMA WLAN MQ_IOSCHED_DEADLINE"
 
 if ! command -v docker >/dev/null 2>&1; then
     echo "error: docker not found — required to build the kernel in an arm64 container" >&2
@@ -191,12 +208,73 @@ if [ -n "$missing" ]; then
 fi
 echo "    all required symbols present."
 
+# INT-valued pin the =y gate above cannot see: MIN_COUNT=8 is the measured
+# container-workload fix (see the fragment loop section); an upstream default
+# change here would otherwise ship broken in-container mount -o loop through
+# a green gate.
+if ! grep -q "^CONFIG_BLK_DEV_LOOP_MIN_COUNT=8$" .config; then
+    echo "error: CONFIG_BLK_DEV_LOOP_MIN_COUNT is not 8 in .config (upstream default change?)" >&2
+    exit 1
+fi
+
+# Deliberate offs (default-y or chained): a rename or dep change can make
+# olddefconfig drop the "# CONFIG_x is not set" pin, and the upstream default
+# silently re-enables a feature the fragment records as excluded — the positive
+# asserts above can never see it. Both terminal states fail the build: the symbol
+# resolved on (=y/=m: the exclusion came back), or vanished from .config
+# (upstream removal OR rename — indistinguishable here, and a renamed default-y
+# successor would otherwise resurrect). A vanished pin needs a human: one fragment
+# edit before the next green run.
+echo "==> [container] asserting deliberate-off CONFIG symbols"
+resurrected=""
+vanished=""
+for sym in ${REQUIRED_OFF_SYMBOLS}; do
+    if grep -q "^CONFIG_${sym}=" .config; then
+        resurrected="${resurrected} ${sym}"
+    elif ! grep -q "^# CONFIG_${sym} is not set" .config; then
+        vanished="${vanished} ${sym}"
+    fi
+done
+if [ -n "$resurrected" ]; then
+    echo "error: deliberate-off CONFIG symbols turned back ON after olddefconfig:" >&2
+    for s in $resurrected; do echo "  CONFIG_$s" >&2; done
+    echo "(the fragment pins them off; check upstream Kconfig renames/defaults — nothing was built)" >&2
+    exit 1
+fi
+if [ -n "$vanished" ]; then
+    echo "error: deliberate-off CONFIG symbols vanished from .config after olddefconfig:" >&2
+    for s in $vanished; do echo "  CONFIG_$s" >&2; done
+    echo "(upstream removal OR rename — indistinguishable from .config alone. If removed:" >&2
+    echo "drop the pin here and in the fragment — but first check the release notes for a" >&2
+    echo "default-y successor under a new name before the next build. Nothing was built.)" >&2
+    exit 1
+fi
+echo "    all deliberate-off symbols still off."
+
 # --- Phase 3: moby check-config.sh; hard-fail on Generally Necessary misses ---
 echo "==> [container] running moby check-config.sh"
-curl -fSL -o /tmp/check-config.sh "${CHECKCONFIG_URL}"
-# Verify BEFORE executing. This runs as root in a container that bind-mounts Assets/
-# read-write and holds the kernel source, so an unverified script here is root RCE into the
-# artifact users install — and CI would then sign the result as authentic.
+# The build volume is the cache: keep the last fetched copy of the pinned script
+# (in /build) so local rebuilds do not depend on github CDN reachability, which is
+# flaky on locked-down corporate networks. A MOBY_CHECKCONFIG_* bump in versions.env
+# changes the pin, the cached copy stops matching, and the fetch happens fresh —
+# and every fetched copy is re-verified below before use, either way.
+if [ -f /build/cache/check-config.sh ] \
+   && [ "$(sha256sum /build/cache/check-config.sh | cut -c1-64)" = "$CHECKCONFIG_SHA256" ]; then
+    cp /build/cache/check-config.sh /tmp/check-config.sh
+    echo "    using cached copy (sha256 matches the versions.env pin)"
+else
+    curl -fSL -o /tmp/check-config.sh "${CHECKCONFIG_URL}"
+    mkdir -p /build/cache
+    cp /tmp/check-config.sh /build/cache/check-config.sh.tmp
+    mv /build/cache/check-config.sh.tmp /build/cache/check-config.sh
+fi
+# Verify BEFORE executing, both paths. This runs as root in a container that
+# bind-mounts Assets/ read-write and holds the kernel source, so unverified script
+# bytes here are root RCE into the artifact users install — and CI would then sign
+# the result as authentic. Verifying the /tmp copy (not the cache source) makes the
+# executed file the verified file on every path — including a torn or raced cp
+# from the shared volume — and the tmp+mv cache write above makes a half-written
+# cache unobservable to another build.
 echo "${CHECKCONFIG_SHA256}  /tmp/check-config.sh" | sha256sum -c -
 chmod +x /tmp/check-config.sh
 report="$(CONFIG=.config bash /tmp/check-config.sh .config 2>&1 || true)"
@@ -249,6 +327,7 @@ docker run --rm --platform "$PLATFORM" \
     -e OUT_NAME="$OUT_NAME" \
     -e CONFIG_ONLY="${CONFIG_ONLY:-0}" \
     -e REQUIRED_SYMBOLS="${REQUIRED_SYMBOLS[*]}" \
+    -e REQUIRED_OFF_SYMBOLS="$REQUIRED_OFF_SYMBOLS" \
     -v "$VOLUME":/build \
     -v "$PWD/$FRAGMENT":/tmp/velox.fragment:ro \
     -v "$PWD/guest/kernel/patches":/tmp/patches:ro \
