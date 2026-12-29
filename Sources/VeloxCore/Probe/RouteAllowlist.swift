@@ -1,3 +1,4 @@
+// probe change 2: retrigger behavior (no functional change)
 import Foundation
 
 /// Best-effort allowlist deciding which container IPs named access may route to.
